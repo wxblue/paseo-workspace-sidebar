@@ -1,8 +1,8 @@
 {
   "name": "paseo-workspace-sidebar",
   "private": true,
-  "version": "0.1.0",
-  "description": "A host-grouped Paseo sidebar for projects, workspaces and sessions with filters, live status and AI renaming.",
+  "version": "0.1.1",
+  "description": "Browse projects, workspaces, and agent sessions by host, with search, filters, live status, and AI renaming.",
   "author": "wxblue",
   "license": "MIT",
   "repository": {
