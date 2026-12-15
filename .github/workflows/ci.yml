@@ -1,0 +1,28 @@
+name: Sidebar checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm pack --dry-run --ignore-scripts
+      - name: Install browser and Paseo
+        run: |
+          npx playwright install --with-deps chromium
+          npm install --global @getpaseo/cli@0.21.3
+      - run: npm run test:e2e

@@ -1,0 +1,27 @@
+{
+  "id": "paseo-workspace-sidebar",
+  "name": "Workspace Sidebar",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshots/en-US/desktop.png",
+    "assets/screenshots/en-US/mobile.png",
+    "assets/screenshots/en-US/ai-rename.png",
+    "assets/screenshots/en-US/host-color.png"
+  ],
+  "description": "按主机分组浏览项目、工作区和会话，支持组合筛选、折叠状态提示和 AI 重命名。",
+  "translations": {
+    "zh-CN": {
+      "name": "工作区侧栏",
+      "media": [
+        "assets/screenshots/zh-CN/desktop.png",
+        "assets/screenshots/zh-CN/mobile.png",
+        "assets/screenshots/zh-CN/ai-rename.png",
+        "assets/screenshots/zh-CN/host-color.png"
+      ],
+      "description": "按主机分组浏览项目、工作区和会话，支持组合筛选、折叠状态提示和 AI 重命名。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.20.0"
+  }
+}

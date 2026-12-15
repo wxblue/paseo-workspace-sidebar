@@ -1,0 +1,4 @@
+{
+  "id": "sidebar-test-provider",
+  "requirements": { "paseo": ">=0.20.0" }
+}
