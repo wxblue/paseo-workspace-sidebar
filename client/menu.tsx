@@ -1,25 +1,30 @@
-import { useAgent, useAgents, usePaseo, useRpc, useTranslation, useWorkspace, type AgentRef, type PluginSidebarViewProps } from "@getpaseo/plugin/client";
-import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useAgent, useAgents, useHosts, usePaseo, useProject, useRpc, useTranslation, useWorkspace, useWorkspaces, type AgentRef, type PluginSidebarViewProps, type ProjectRef, type WorkspaceRef } from "@getpaseo/plugin/client";
+import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Popover, useCompact, type Point } from "./popover";
 import { useMutation } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { MAX_TITLE_LENGTH, renameTitle, suggestTitle, type TitleFailure } from "../shared/titles";
+import { MAX_TITLE_LENGTH, renameTitle, type TitleFailure } from "../shared/titles";
 import { messages } from "./messages";
 import { isAgentActive, isWorking } from "./status";
 import { fontSize } from "./theme";
-import { groupRefs, type RowRef } from "./tree";
-import { ContextMenu } from "./context-menu";
+import { groupRefs, workspaceLabel, type RowRef } from "./tree";
+import type { FailedRename } from "./rename-tasks";
+import { ContextMenu, type MenuItem } from "./context-menu";
+import { LabelMenu } from "./label-menu";
+import { removeProject, sameMembers } from "../shared/projects";
 
 type Theme = PluginSidebarViewProps["theme"];
-export type MenuStage = { anchor: View } | "manual" | "archive" | "ai";
-type Stage = MenuStage | "choose";
-type Request = { kind: "manual"; title: string | null } | { kind: "ai"; source: AgentRef["id"] } | { kind: "archive" };
+export type MenuStage = { anchor: View; point?: Point } | "manual" | "archive" | "choose" | "remove";
+type Request = { kind: "manual"; title: string | null } | { kind: "archive" };
 
 export interface MenuTarget {
   reference: RowRef;
   label: string;
   title: string | null;
   placeholder?: string;
+  path?: string;
+  branch?: string | null;
   pinned?: boolean;
   canArchive?: boolean;
 }
@@ -52,28 +57,30 @@ function useArchiveAvailability(reference: RowRef) {
 }
 
 export function RowMenu({
-  target, initialStage, compact, theme, workspaceAgents, onClose, togglePin, openProject,
+  target, initialStage, compact, theme, workspaceAgents, onClose, togglePin, openProject, onSelect, renaming, startAutomatic, anchor,
 }: {
+  anchor: View | null;
   target: MenuTarget;
   initialStage: MenuStage;
   compact: boolean;
   theme: Theme;
   workspaceAgents: readonly AgentRef[];
+  renaming: boolean;
+  startAutomatic(target: MenuTarget, sourceId?: string): void;
   onClose(): void;
+  onSelect(reference: WorkspaceRef): void;
   togglePin(target: MenuTarget): Promise<void>;
   openProject: PluginSidebarViewProps["navigation"]["openProject"];
 }) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const paseo = usePaseo();
-  const suggest = useRpc(suggestTitle);
   const rename = useRpc(renameTitle);
-  const [stage, setStage] = useState<Stage>(initialStage);
+  const [stage, setStage] = useState<MenuStage>(initialStage);
   const [draft, setDraft] = useState(target.title ?? "");
   const [source, setSource] = useState<AgentRef | null>(null);
   const [error, setError] = useState<TitleFailure["error"] | "archiveFailed" | null>(null);
   const locked = useRef(false);
-  const autoRenamePending = useRef(initialStage === "ai");
   const { reference } = target;
   const { colors } = theme;
   const canArchive = useArchiveAvailability(reference);
@@ -106,15 +113,7 @@ export function RowMenu({
         target: { kind: reference.kind, id: reference.id },
         expectedTitle: target.title,
       };
-      if (action.kind === "manual") return rename({ ...input, title: action.title });
-
-      let result;
-      try {
-        result = await suggest({ ...input, sourceAgentId: action.source });
-      } catch {
-        return { ok: false as const, error: "generationFailed" as const };
-      }
-      return result.ok ? rename({ ...input, title: result.title }) : result;
+      return rename({ ...input, title: action.title });
     },
     onSuccess(result, action) {
       if (result.ok) {
@@ -129,32 +128,12 @@ export function RowMenu({
   });
 
   const { mutate } = mutation;
-  const submit = useCallback((action: Request) => {
-    if (locked.current) return;
+  function submit(action: Request) {
+    if (locked.current || (action.kind === "manual" && renaming)) return;
     locked.current = true;
     setError(null);
     mutate(action);
-  }, [mutate]);
-
-  const startAutomatic = useCallback(() => {
-    setStage("ai");
-    if (reference.kind === "agent") {
-      submit({ kind: "ai", source: reference.id });
-    } else if (workspaceAgents.length === 1) {
-      submit({ kind: "ai", source: workspaceAgents[0].id });
-    } else if (workspaceAgents.length > 1) {
-      setError(null);
-      setStage("choose");
-    } else {
-      setError("empty");
-    }
-  }, [reference, submit, workspaceAgents]);
-
-  useEffect(() => {
-    if (!autoRenamePending.current) return;
-    autoRenamePending.current = false;
-    startAutomatic();
-  }, [startAutomatic]);
+  }
 
   const close = () => { if (!locked.current) onClose(); };
   const saveManual = () => {
@@ -163,32 +142,62 @@ export function RowMenu({
     }
   };
   if (typeof stage === "object") {
+    const items: MenuItem[] = [];
+    function addCopy(name: string, value: string | undefined | null, testID: string) {
+      if (!value?.trim()) return;
+      items.push({ name, icon: "Copy", testID, async onPress() {
+        onClose();
+        try {
+          await copyText(value);
+          toast.show(t("copied"), { variant: "success" });
+        } catch {
+          toast.error(t("copyFailed"));
+        }
+      } });
+    }
+    addCopy(t("copyPath"), target.path, "workspace-tree-copy-path");
+    addCopy(t("copyBranch"), target.branch, "workspace-tree-copy-branch");
+    if (reference.kind === "project") {
+      items.push({ name: t("newWorkspace"), icon: "FolderPlus", onPress: () => { onClose(); openProject(reference); } });
+      items.push({ name: t("removeProject"), icon: "FolderMinus", divider: true, destructive: true,
+        testID: "workspace-tree-remove-project", onPress: () => setStage("remove") });
+    } else {
+      const pin = { name: t(target.pinned ? "unpin" : "pin"), icon: target.pinned ? "PinOff" : "Pin",
+        onPress: () => { onClose(); void togglePin(target); } };
+      if (reference.kind === "agent") items.push(pin);
+      items.push(
+        { name: t(reference.kind === "workspace" ? "renameWorkspace" : "rename"), icon: "Pencil",
+          testID: "workspace-tree-rename", disabled: renaming, onPress: () => setStage("manual") },
+        { name: t("aiRename"), icon: "Sparkles", testID: "workspace-tree-ai-rename", disabled: renaming,
+          onPress: () => startAutomatic(target) },
+      );
+      if (reference.kind === "workspace") {
+        items.push(pin,
+          { name: t("labels"), icon: "Tag", testID: "workspace-tree-labels",
+            submenu: (back) => <LabelMenu reference={reference} theme={theme} compact={compact} back={back} /> },
+          { name: t("select"), icon: "SquareCheckBig", testID: "workspace-tree-select",
+            onPress: () => { onClose(); onSelect(reference); } },
+        );
+      }
+      if (canArchive) items.push({ name: t("archive"), icon: "Archive", divider: true, onPress: () => setStage("archive") });
+    }
     return <ContextMenu anchor={stage.anchor} label={t("menu", { name: target.label })}
-      theme={theme} compact={compact} onClose={onClose}
-      items={reference.kind === "project" ? [
-        { name: t("newWorkspace"), icon: "FolderPlus", onPress: () => { onClose(); openProject(reference); } },
-      ] : [
-        { name: t(target.pinned ? "unpin" : "pin"), icon: target.pinned ? "PinOff" : "Pin",
-          onPress: () => { onClose(); void togglePin(target); } },
-        { name: t("rename"), icon: "Pencil", testID: "workspace-tree-rename", onPress: () => setStage("manual") },
-        { name: t("aiRename"), icon: "Sparkles", testID: "workspace-tree-ai-rename", onPress: startAutomatic },
-        ...(canArchive ? [{ name: t("archive"), icon: "Archive", divider: true, onPress: () => setStage("archive") }] : []),
-      ]} />;
+      theme={theme} compact={compact} onClose={onClose} items={items} />;
+  }
+  if (reference.kind === "project") {
+    return <RemoveProject reference={reference} target={target} theme={theme} anchor={anchor} onClose={onClose} />;
   }
   const title = stage === "archive" ? t(reference.kind === "workspace" ? "archiveWorkspace" : "archiveAgent")
     : t(reference.kind === "workspace" ? "renameWorkspace" : "renameAgent");
 
   return (
-    <Modal title={title} open onOpenChange={(open) => { if (!open) close(); }}>
-      <Modal.Content>
+    <Popover title={title} anchor={anchor} theme={theme} onClose={close}>
         {stage === "archive" && (
           <>
-            <Text style={{ color: colors.foreground }}>
+            <Text style={{ fontSize: fontSize(theme, "sm", 13), color: colors.foreground }}>
               {t(reference.kind === "workspace" ? "archiveWorkspacePrompt" : "archiveAgentPrompt", { name: target.label })}
             </Text>
-            {!canArchive && <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{t("archiveUnavailable")}</Text>}
-            <Action theme={theme} name={t("archive")} primary disabled={mutation.isPending || !canArchive}
-              onPress={() => submit({ kind: "archive" })} testID="workspace-tree-archive-confirm" />
+            {!canArchive && <Text accessibilityRole="alert" style={{ fontSize: fontSize(theme, "sm", 13), color: colors.statusWarning }}>{t("archiveUnavailable")}</Text>}
           </>
         )}
         {stage === "manual" && (
@@ -200,46 +209,135 @@ export function RowMenu({
               value={draft}
               onChangeText={setDraft}
               onSubmitEditing={saveManual}
-              editable={!mutation.isPending}
+              editable={!mutation.isPending && !renaming}
               placeholder={target.placeholder}
               placeholderTextColor={colors.foregroundMuted}
               maxLength={MAX_TITLE_LENGTH}
               returnKeyType="done"
               style={{
-                padding: 10, color: colors.foreground, borderRadius: 6, borderWidth: 1,
-                borderColor: colors.border, backgroundColor: colors.surface1, fontSize: fontSize(theme, "base", 14),
+                paddingVertical: compact ? 9 : 6, paddingHorizontal: 8, color: colors.foreground, borderRadius: 5, borderWidth: 1,
+                borderColor: colors.border, backgroundColor: colors.surface0, fontSize: fontSize(theme, "sm", 13),
               }}
             />
-            {reference.kind === "workspace" && <Text style={{ color: colors.foregroundMuted }}>{t("clearHint")}</Text>}
-            <Action theme={theme} name={t("save")} primary disabled={mutation.isPending || (reference.kind === "agent" && !draft.trim())}
-              onPress={saveManual} testID="workspace-tree-save-title" />
+            {reference.kind === "workspace" && <Text style={{ fontSize: fontSize(theme, "sm", 13), color: colors.foregroundMuted }}>{t("clearHint")}</Text>}
           </>
         )}
         {stage === "choose" && (
           <>
-            <Text style={{ color: colors.foreground }}>{t("source")}</Text>
+            <Text style={{ fontSize: fontSize(theme, "sm", 13), color: colors.foreground }}>{t("source")}</Text>
             {workspaceAgents.map((agent) => <SourceRow key={agent.key} agent={agent} theme={theme}
               selected={source?.key === agent.key} onSelect={() => setSource(agent)} disabled={mutation.isPending} />)}
-            <Action theme={theme} name={t("generate")} primary
-              disabled={mutation.isPending || !workspaceAgents.some((agent) => agent.key === source?.key)}
-              onPress={() => { if (source) submit({ kind: "ai", source: source.id }); }} testID="workspace-tree-generate-title" />
           </>
         )}
         {mutation.isPending && (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }} accessibilityLiveRegion="polite">
             <ActivityIndicator size="small" color={colors.accent} />
-            <Text style={{ color: colors.foreground }}>
-              {t(mutation.variables?.kind === "ai" ? "generating"
-                : mutation.variables?.kind === "archive" ? "archiving" : "saving")}
+            <Text style={{ fontSize: fontSize(theme, "sm", 13), color: colors.foreground }}>
+              {t(mutation.variables?.kind === "archive" ? "archiving" : "saving")}
             </Text>
           </View>
         )}
-        {error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{t(`errors.${error}`)}</Text>}
-        <Action theme={theme} name={t("cancel")} disabled={mutation.isPending} onPress={close} />
-      </Modal.Content>
-    </Modal>
+        {error && <Text accessibilityRole="alert" style={{ fontSize: fontSize(theme, "sm", 13), color: colors.statusDanger }}>{t(`errors.${error}`)}</Text>}
+        <View style={actions}>
+          <Action theme={theme} name={t("cancel")} disabled={mutation.isPending} onPress={close} />
+          {stage === "archive" && <Action theme={theme} name={t("archive")} primary disabled={mutation.isPending || !canArchive}
+            onPress={() => submit({ kind: "archive" })} testID="workspace-tree-archive-confirm" />}
+          {stage === "manual" && <Action theme={theme} name={t("save")} primary disabled={renaming || mutation.isPending || (reference.kind === "agent" && !draft.trim())}
+            onPress={saveManual} testID="workspace-tree-save-title" />}
+          {stage === "choose" && <Action theme={theme} name={t("generate")} primary
+            disabled={renaming || !workspaceAgents.some((agent) => agent.key === source?.key)}
+            onPress={() => { if (source) startAutomatic(target, source.id); }} testID="workspace-tree-generate-title" />}
+        </View>
+    </Popover>
   );
 }
+
+function RemoveProject({ reference, target, theme, anchor, onClose }: {
+  reference: ProjectRef;
+  target: MenuTarget;
+  theme: Theme;
+  anchor: View | null;
+  onClose(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const remove = useRpc(removeProject);
+  const host = useHosts().find((item) => item.serverId === reference.hostId);
+  const project = useProject(reference);
+  const workspaces = useWorkspaces({ hosts: [reference.hostId], where: (item) => item.project.key === reference.key });
+  const keys = new Set(workspaces.map((item) => item.key));
+  const agents = useAgents({ hosts: [reference.hostId], where: (agent) => keys.has(agent.workspace.key) });
+  const workspaceIds = workspaces.map((workspace) => workspace.id);
+  const agentIds = agents.map((agent) => agent.id);
+  const [expected] = useState({ workspaceIds, agentIds });
+  const locked = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
+  const valid = host?.status === "online" && project?.rootPath === target.path
+    && sameMembers(expected.workspaceIds, workspaceIds) && sameMembers(expected.agentIds, agentIds);
+  function close() { if (!locked.current) onClose(); }
+  async function confirm() {
+    if (locked.current || !valid || !target.path) return;
+    locked.current = true;
+    setPending(true);
+    setError(undefined);
+    try {
+      const result = await remove({ hostId: reference.hostId, projectId: reference.id, rootPath: target.path, ...expected });
+      if (!result.ok) {
+        setError(t(`errors.${result.error}`));
+        return;
+      }
+      toast.show(t("projectRemoved"), { variant: "success" });
+      onClose();
+    } catch {
+      setError(t("errors.removeFailed"));
+    } finally {
+      locked.current = false;
+      setPending(false);
+    }
+  }
+  return <Popover anchor={anchor} theme={theme} title={t("removeProject")} onClose={close} preferredHeight={340}>
+    <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.foreground, fontWeight: "600" }}>{host?.label || reference.hostId} · {target.label}</Text>
+    <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.foregroundMuted }}>{target.path}</Text>
+    <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.foreground }}>{t("removeImpact", { workspaces: workspaces.length, agents: agents.length })}</Text>
+    {(error || !valid) && !pending && <Text accessibilityRole="alert" style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.statusDanger }}>
+      {error || t(host?.status === "online" ? "errors.projectChanged" : "offline")}
+    </Text>}
+    <View style={actions}>
+      <Action theme={theme} name={t("cancel")} disabled={pending} onPress={close} testID="workspace-remove-cancel" />
+      <Action theme={theme} name={t(pending ? "removing" : "removeProject")} disabled={!valid || pending}
+        destructive onPress={confirm} testID="workspace-remove-confirm" />
+    </View>
+  </Popover>;
+}
+
+export function RenameFailureDialog({ anchor, failure, theme, dismiss, retry, renaming }: {
+  anchor: View | null;
+  failure: FailedRename;
+  theme: Theme;
+  dismiss(): void;
+  retry(target: MenuTarget, sourceId?: string): void;
+  renaming: boolean;
+}) {
+  const { t } = useTranslation(messages);
+  const { target, error, sourceId } = failure;
+  const ref = target.reference;
+  const workspace = useWorkspace(ref.kind === "workspace" ? ref : "");
+  const agent = useAgent(ref.kind === "agent" ? ref : "");
+  const current = workspace ? { ...target, title: workspace.title, label: workspaceLabel(workspace).label }
+    : agent ? { ...target, title: agent.title, label: agent.title?.trim() || t("untitledAgent") } : target;
+  return <Popover title={t("renameFailed")} anchor={anchor} theme={theme} onClose={dismiss}>
+      <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.foreground, fontWeight: "600" }}>{current.label}</Text>
+      <Text accessibilityRole="alert" style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.statusDanger }}>{t(`errors.${error}`)}</Text>
+      <View style={actions}>
+        <Action theme={theme} name={t("close")} onPress={dismiss} testID="workspace-rename-close" />
+        <Action theme={theme} name={t("retry")} primary disabled={renaming} testID="workspace-rename-retry"
+          onPress={() => { dismiss(); retry(current, sourceId); }} />
+      </View>
+  </Popover>;
+}
+
+export const actions = { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 } as const;
 
 function SourceRow({ agent, theme, selected, onSelect, disabled }: {
   agent: AgentRef;
@@ -256,18 +354,21 @@ function SourceRow({ agent, theme, selected, onSelect, disabled }: {
     onPress={onSelect} testID={"workspace-tree-source-" + agent.id} />;
 }
 
-function Action({ theme, name, onPress, icon, selected, primary, disabled, testID }: {
+export function Action({ theme, name, onPress, icon, selected, primary, disabled, testID, destructive }: {
   theme: Theme;
   name: string;
   onPress(): void;
   icon?: string;
   selected?: boolean;
   primary?: boolean;
+  destructive?: boolean;
   disabled?: boolean;
   testID?: string;
 }) {
   const { colors } = theme;
-  const foreground = primary ? colors.accentForeground : colors.foreground;
+  const foreground = destructive ? colors.statusDanger : primary ? colors.accentForeground : colors.foreground;
+  const compact = useCompact();
+  const [hover, setHover] = useState(false);
   return (
     <Pressable
       accessibilityRole={selected === undefined ? "button" : "radio"}
@@ -275,15 +376,16 @@ function Action({ theme, name, onPress, icon, selected, primary, disabled, testI
       aria-disabled={disabled}
       disabled={disabled}
       onPress={onPress}
+      onHoverIn={() => setHover(true)} onHoverOut={() => setHover(false)}
       testID={testID}
       style={({ pressed }) => ({
-        flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12,
-        minHeight: 44, borderRadius: 6, opacity: disabled ? 0.5 : 1,
-        backgroundColor: primary ? colors.accent : pressed || selected ? colors.surface2 : colors.surface1,
+        flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10,
+        minHeight: compact ? 42 : 30, borderRadius: 5, opacity: disabled ? 0.5 : pressed ? 0.8 : 1,
+        backgroundColor: primary ? colors.accent : pressed || hover || selected ? colors.surface2 : colors.surface1,
       })}
     >
       {icon && <Icon name={icon} size={16} color={foreground} />}
-      <Text style={{ flex: 1, color: foreground, fontSize: fontSize(theme, "base", 14) }}>{name}</Text>
+      <Text style={{ flexShrink: 1, color: foreground, fontSize: fontSize(theme, "sm", 13) }}>{name}</Text>
     </Pressable>
   );
 }

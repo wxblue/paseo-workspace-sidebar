@@ -6,6 +6,7 @@ import {
   useProject,
   useProjects,
   useSettings,
+  useSubscription,
   useTranslation,
   useWorkspace,
   useWorkspaces,
@@ -16,9 +17,13 @@ import {
 } from "@getpaseo/plugin/client";
 import { FlatList, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
 import * as pluginUi from "@getpaseo/plugin/client/ui";
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
-import { RowMenu, type MenuStage, type MenuTarget } from "./menu";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
+import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
+import { RenameFailureDialog, RowMenu, type MenuStage, type MenuTarget } from "./menu";
+import { activeRenames, titleKey } from "../shared/titles";
+import type { RenameTasks } from "./rename-tasks";
+import { selectWorkspace, type Selection } from "./selection";
+import { SelectionBar } from "./selection-bar";
 import { messages } from "./messages";
 import { EMPTY_FILTERS, filterTree, type SidebarFilters } from "./filter";
 import { FilterResults } from "./filter-results";
@@ -27,12 +32,21 @@ import { aggregateGroupStatuses, isAgentActive, isWorking, sessionStatus, type S
 import { StatusMark } from "./status-mark";
 import { fontSize } from "./theme";
 import { hostBackground, HostColorPicker, hostColors, selectedColor } from "./host-colors";
+import { Catalog, labelPreferences, WorkspaceLabels } from "./label-display";
+import { migrateFilters, type HostLabelChange } from "./labels";
+import { watchLabels, type LabelCatalog } from "../shared/labels";
+import { ClickPoint, CompactLayout, type Point } from "./popover";
 import { groupRefs, hostKey, visibleRows, withHostHeaders, workspaceLabel, type HostHeader, type TreeData, type TreeRow } from "./tree";
 
 type RowProps = Pick<PluginSidebarViewProps, "theme" | "layout"> & {
   row: TreeRow;
+  anchors: Map<string, View>;
   active: boolean;
-  open(): void;
+  selecting: boolean;
+  checked: boolean;
+  renaming: boolean;
+  startAutomatic(target: MenuTarget): void;
+  open(shift: boolean): void;
   toggle(): void;
   showMenu(target: MenuTarget, stage: MenuStage): void;
   togglePin(target: MenuTarget): void;
@@ -43,7 +57,7 @@ const noAgents: readonly AgentRef[] = [];
 const ROW_CONTENT_PADDING = 3;
 const ROW_ICON_GAP = 6;
 const SESSION_PIN = "paseo-workspace-sidebar.pinnedAt";
-const EMPTY_INDEX = { projectText: new Map(), workspaceText: new Map(), session: new Map() };
+const EMPTY_INDEX = { projectText: new Map(), workspaceText: new Map(), workspaceLabels: new Map(), session: new Map() };
 const ProjectIcon = (pluginUi as typeof pluginUi & {
   ProjectIcon?: ComponentType<{ project: ProjectRef; displayName: string; size: number }>;
 }).ProjectIcon; // Paseo 0.20 uses the folder icon fallback.
@@ -65,13 +79,26 @@ function setMembership(current: Set<string>, key: string, included: boolean) {
   return next;
 }
 
-export function Sidebar({ active, navigation, theme, layout }: PluginSidebarViewProps) {
+export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSidebarViewProps & { tasks: RenameTasks }) {
   const { t } = useTranslation(messages);
   const paseo = usePaseo();
   const toast = useToast();
   const hosts = useHosts();
+  const [catalog, setCatalog] = useState<LabelCatalog | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [labelChanges, setLabelChanges] = useState<HostLabelChange[]>([]);
+  const labelStream = useSubscription(watchLabels, { attempt }, (event) => {
+    setCatalog(event);
+    if (event?.change) {
+      const { hostId, change } = event;
+      setLabelChanges((queue) => [...queue, { hostId, change }]);
+    }
+  });
+  const labelGroups = useWorkspaces({ where: (workspace) => !workspace.background, groupBy: (workspace) => workspace.labels });
   const colors = useSettings(hostColors);
-  const [colorTarget, setColorTarget] = useState<HostHeader | null>(null);
+  const [colorTarget, setColorTarget] = useState<{ host: HostHeader; anchor: View; point?: Point } | null>(null);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const anchors = useRef(new Map<string, View>()).current;
   const projects = useProjects({ orderBy: "displayName" });
   const workspaceGroups = useWorkspaces({
     where: (workspace) => !workspace.background,
@@ -106,10 +133,51 @@ export function Sidebar({ active, navigation, theme, layout }: PluginSidebarView
   const [collapsedResults, setCollapsedResults] = useState(new Set<string>());
   const [search, setSearch] = useState("");
   const query = useDeferredValue(search.trim());
-  const [filters, setFilters] = useState(EMPTY_FILTERS);
+  const [sessionFilters, setFilters] = useState(EMPTY_FILTERS);
+  const preferences = useSettings(labelPreferences);
+  const savingPreferences = useRef(false);
+  const [migrationFailed, setMigrationFailed] = useState(false);
+  const showLabels = preferences.status !== "ready" || preferences.values.visible;
+  const savedLabels = preferences.status === "ready" ? preferences.values.selected : sessionFilters.labels;
+  const selectedLabels = useMemo(() => migrateFilters(savedLabels, labelChanges, labelGroups),
+    [savedLabels, labelChanges, labelGroups]);
+  const filters = useMemo(() => ({ ...sessionFilters, labels: selectedLabels }), [sessionFilters, selectedLabels]);
+  // Both local and remote edits arrive on this stream, including while the
+  // filter panel is closed. Preserve their order across device settings saves.
+  useEffect(() => {
+    if (!labelChanges.length || preferences.status !== "ready" || preferences.saving || savingPreferences.current) return;
+    if (selectedLabels === savedLabels) {
+      setLabelChanges((queue) => queue.slice(labelChanges.length));
+      setMigrationFailed(false);
+    } else if (!migrationFailed) {
+      setCollapsedResults(new Set());
+      void saveLabels(showLabels, selectedLabels);
+    }
+  }, [labelChanges, preferences, savedLabels, selectedLabels, showLabels, migrationFailed]);
   const [menu, setMenu] = useState<{ target: MenuTarget; stage: MenuStage } | null>(null);
+  const { pending, failures } = useSyncExternalStore(tasks.subscribe, tasks.snapshot);
+  const [remoteRenames, setRemoteRenames] = useState(new Set<string>());
+  const subscription = useSubscription(activeRenames, {}, (keys) => setRemoteRenames(new Set(keys)));
+  const failure = failures[0];
+  function isRenaming(ref: TreeRow["ref"]) {
+    const key = titleKey(ref.hostId, ref);
+    return pending.has(key) || (subscription.status === "live" && remoteRenames.has(key));
+  }
+  function startAutomatic(target: MenuTarget, sourceId?: string) {
+    const ref = target.reference;
+    if (ref.kind === "project" || isRenaming(ref)) return;
+    const sources = agents.get(ref.key) ?? noAgents;
+    const missingSource = sourceId && !sources.some((source) => source.id === sourceId);
+    if (ref.kind === "workspace" && sources.length && (missingSource || (!sourceId && sources.length > 1))) {
+      setMenu({ target, stage: "choose" });
+      return;
+    }
+    setMenu(null);
+    void tasks.start(target, ref.kind === "agent" ? ref.id : sources.length ? sourceId ?? sources[0].id : undefined);
+  }
+  const [selection, setSelection] = useState<Selection | null>(null);
   const pinning = useRef(new Set<string>());
-  const expandResults = query.length > 0 || filters.providers.length > 0 || filters.statuses.length > 0;
+  const expandResults = query.length > 0 || filters.providers.length > 0 || filters.statuses.length > 0 || filters.labels.length > 0;
   const filtering = expandResults || filters.hosts.length > 0 || filters.projects.length > 0;
   const activeWorkspaceKey = active.workspace?.key;
   const activeAgentKey = active.agent?.key;
@@ -135,7 +203,29 @@ export function Sidebar({ active, navigation, theme, layout }: PluginSidebarView
     setCollapsedResults(new Set());
   }
 
+  async function saveLabels(visible: boolean, selected: readonly string[]) {
+    if (preferences.status !== "ready" || preferences.saving || savingPreferences.current) return;
+    savingPreferences.current = true;
+    const saved = await preferences.save({ visible, selected: [...selected] }, preferences.revision);
+    savingPreferences.current = false;
+    if (saved) {
+      // Acknowledge only the batch represented by this write. Later events
+      // must still run against the new settings revision.
+      if (labelChanges.length) setLabelChanges((queue) => queue.slice(labelChanges.length));
+      setMigrationFailed(false);
+    } else {
+      if (labelChanges.length) setMigrationFailed(true);
+      toast.error(t("labelPreferenceError"));
+      // A concurrent device write invalidates the revision. Re-read it so
+      // retry keeps the other writer's visibility setting and selections.
+      await preferences.reload();
+    }
+  }
+
   function updateFilters(value: SidebarFilters) {
+    if (value.labels !== selectedLabels && (value.labels.length || selectedLabels.length)) {
+      void saveLabels(showLabels, value.labels);
+    }
     setFilters(value);
     setCollapsedResults(new Set());
   }
@@ -162,13 +252,14 @@ export function Sidebar({ active, navigation, theme, layout }: PluginSidebarView
     function toggleGroup(key: string) {
       setCollapsed((current) => setMembership(current, key, !current.has(key)));
     }
-    const rows = visibleRows(
+    const rows = withHostHeaders(visibleRows(
       data.projects, data.workspaces, data.agents, closedGroups, openWorkspaces,
       expandResults ? collapsedResults : undefined,
-    );
+    ), hosts, collapsed);
+    const visible = rows.flatMap((row) => "ref" in row && row.ref.kind === "workspace" ? [row.ref] : []);
     return (
       <FlatList
-        data={withHostHeaders(rows, hosts, collapsed)}
+        data={rows}
         keyExtractor={(row) => "ref" in row ? row.ref.key : row.key}
         contentContainerStyle={{ paddingHorizontal: 6, paddingBottom: 12 }}
         keyboardShouldPersistTaps="handled"
@@ -179,14 +270,23 @@ export function Sidebar({ active, navigation, theme, layout }: PluginSidebarView
           if (!("ref" in row)) {
             return <HostRow host={row} theme={theme} compact={layout.compact}
               backgroundColor={hostBackground(theme, selectedColor(colors, row.hostId))}
-              openColors={() => setColorTarget(row)}
+              openColors={(anchor, point) => setColorTarget({ host: row, anchor, point })}
               status={row.expanded ? undefined : groupStatuses.get(row.key)} toggle={() => toggleGroup(row.key)} />;
           }
           const reference = row.ref;
           const props: RowProps = {
-            row, theme, layout,
-            active: reference.key === (activeAgentKey ?? activeWorkspaceKey),
-            open: () => {
+            row, theme, layout, anchors,
+            active: !selection && reference.key === (activeAgentKey ?? activeWorkspaceKey),
+            selecting: !!selection,
+            checked: selection?.refs.has(reference.key) ?? false,
+            renaming: isRenaming(reference),
+            startAutomatic,
+            open: (shift) => {
+              if (reference.kind === "workspace" && (selection || shift)) {
+                setSelection((current) => selectWorkspace(current, reference, shift, visible));
+                return;
+              }
+              if (selection) return;
               if (reference.kind === "workspace") {
                 setOpenWorkspaces((current) => setMembership(current, reference.key, true));
                 setCollapsedResults((current) => setMembership(current, reference.key, false));
@@ -208,7 +308,8 @@ export function Sidebar({ active, navigation, theme, layout }: PluginSidebarView
           switch (reference.kind) {
             case "project": return <ProjectRow {...props} reference={reference}
               status={row.expandable && !row.expanded ? groupStatuses.get(reference.key) : undefined} />;
-            case "workspace": return <WorkspaceRow {...props} reference={reference} working={busyWorkspaces.has(reference.key)} />;
+            case "workspace": return <WorkspaceRow {...props} reference={reference} showLabels={showLabels}
+              working={busyWorkspaces.has(reference.key)} />;
             case "agent": return <AgentRow {...props} reference={reference} />;
           }
         }}
@@ -217,28 +318,54 @@ export function Sidebar({ active, navigation, theme, layout }: PluginSidebarView
   }
 
   return (
+    <CompactLayout.Provider value={layout.compact}>
+    <Catalog.Provider value={labelStream.status === "live" ? catalog : null}>
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }} testID="workspace-sidebar-tree">
       <SidebarToolbar theme={theme} compact={layout.compact} query={search} setQuery={updateSearch}
+        retryCatalog={() => { setCatalog(null); setAttempt((value) => value + 1); }}
+        retryMigration={migrationFailed ? () => void saveLabels(showLabels, selectedLabels) : undefined}
+        open={filterOpen} setOpen={setFilterOpen}
+        showLabels={showLabels} toggleLabels={() => void saveLabels(!showLabels, selectedLabels)}
+        savingLabels={preferences.saving || preferences.status !== "ready"}
         hosts={hosts} projects={projects} filters={filters} setFilters={updateFilters} />
       {expandResults
         ? <FilterResults data={tree} query={query} filters={filters} hosts={hosts}>{renderList}</FilterResults>
         : renderList(filtering ? filterTree(tree, filters, "", EMPTY_INDEX) : tree)}
-      {colorTarget && <HostColorPicker host={colorTarget} settings={colors} theme={theme} close={() => setColorTarget(null)} />}
+      {selection && <SelectionBar selection={selection} setSelection={setSelection} hosts={hosts}
+        busy={busyWorkspaces} theme={theme} overlay={!!colorTarget || filterOpen} />}
+      <ClickPoint.Provider value={colorTarget?.point ?? (typeof menu?.stage === "object" ? menu.stage.point : undefined)}>
+      {colorTarget && <HostColorPicker {...colorTarget} settings={colors} theme={theme} close={() => setColorTarget(null)} />}
       {menu && (
         <RowMenu
-          key={menu.target.reference.key}
+          key={menu.target.reference.key + (menu.stage === "choose" ? ":choose" : "")}
           target={menu.target}
+          anchor={anchors.get(menu.target.reference.key) ?? null}
+          renaming={isRenaming(menu.target.reference)}
+          startAutomatic={startAutomatic}
           initialStage={menu.stage}
           compact={layout.compact}
           theme={theme}
           workspaceAgents={menu.target.reference.kind === "workspace" ? agents.get(menu.target.reference.key) ?? noAgents : noAgents}
           onClose={() => setMenu(null)}
+          onSelect={(ref) => setSelection(selectWorkspace(null, ref, false, []))}
           togglePin={togglePin}
           openProject={navigation.openProject}
         />
       )}
+      </ClickPoint.Provider>
+      {failure && !menu && !colorTarget && !filterOpen && !selection && <RenameFailureDialog failure={failure} theme={theme}
+        key={failure.target.reference.key} anchor={anchors.get(failure.target.reference.key) ?? null}
+        renaming={isRenaming(failure.target.reference)}
+        dismiss={() => tasks.dismiss(failure)} retry={startAutomatic} />}
     </View>
+    </Catalog.Provider>
+    </CompactLayout.Provider>
   );
+}
+
+type ContextPress = { clientX?: number; clientY?: number; preventDefault(): void; stopPropagation(): void };
+function clickPoint({ clientX, clientY }: ContextPress): Point | undefined {
+  return clientX && clientY ? { x: clientX, y: clientY } : undefined;
 }
 
 function HostRow({ host, theme, compact, status, toggle, backgroundColor, openColors }: {
@@ -246,18 +373,19 @@ function HostRow({ host, theme, compact, status, toggle, backgroundColor, openCo
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
   backgroundColor: string;
-  openColors(): void;
+  openColors(anchor: View, point?: Point): void;
   status?: SessionStatus;
   toggle(): void;
 }) {
   const { colors } = theme;
   const { t } = useTranslation(messages);
+  const button = useRef<View>(null);
   const longPressed = useRef(false);
   const webEvents = Platform.OS === "web" ? {
-    onContextMenu(event: { preventDefault(): void; stopPropagation(): void }) {
+    onContextMenu(event: ContextPress) {
       event.preventDefault();
       event.stopPropagation();
-      openColors();
+      if (button.current) openColors(button.current, clickPoint(event));
     },
     onTouchStart() {
       longPressed.current = false;
@@ -269,13 +397,14 @@ function HostRow({ host, theme, compact, status, toggle, backgroundColor, openCo
   } : {};
   return <View {...webEvents}>
     <Pressable
+      ref={button}
       accessibilityRole="button"
       accessibilityLabel={host.label}
       aria-expanded={host.expanded}
       accessibilityHint={t("hostColorHint")}
       onLongPress={() => {
         longPressed.current = true;
-        openColors();
+        if (button.current) openColors(button.current);
       }}
       testID={"workspace-tree-host-" + host.hostId}
       onPress={toggle}
@@ -297,24 +426,26 @@ function HostRow({ host, theme, compact, status, toggle, backgroundColor, openCo
 }
 
 function ProjectRow({ reference, status, ...props }: RowProps & { reference: ProjectRef; status?: SessionStatus }) {
-  const name = useProject(reference, (project) => project.displayName);
-  if (!name) return null;
+  const project = useProject(reference, ({ displayName, rootPath }) => ({ displayName, rootPath }));
+  if (!project) return null;
+  const name = project.displayName;
   const icon = ProjectIcon ? <ProjectIcon project={reference} displayName={name} size={16} />
     : <Icon name="FolderGit2" size={16} color={props.theme.colors.foregroundMuted} />;
   return <SidebarRow
     {...props}
-    target={{ reference, label: name, title: null }}
+    target={{ reference, label: name, title: null, path: project.rootPath }}
     icon={icon}
     status={status}
   />;
 }
 
-function WorkspaceRow({ reference, working, ...props }: RowProps & {
+function WorkspaceRow({ reference, working, showLabels, ...props }: RowProps & {
   reference: WorkspaceRef;
   working: boolean;
+  showLabels: boolean;
 }) {
-  const workspace = useWorkspace(reference, ({ directory, name, branch, title, pinnedAt, archivingAt, indicator }) => ({
-    directory, name, branch, title, pinnedAt, archivingAt, indicator,
+  const workspace = useWorkspace(reference, ({ directory, name, branch, title, pinnedAt, archivingAt, indicator, labels }) => ({
+    directory, name, branch, title, pinnedAt, archivingAt, indicator, labels,
   }));
   if (!workspace) return null;
   const { base, label } = workspaceLabel(workspace);
@@ -322,9 +453,11 @@ function WorkspaceRow({ reference, working, ...props }: RowProps & {
     {...props}
     target={{
       reference, label, title: workspace.title, placeholder: base, pinned: workspace.pinnedAt !== null,
+      path: workspace.directory, branch: workspace.branch,
       canArchive: !working && !workspace.archivingAt && !isWorking(workspace.indicator),
     }}
     icon={<Icon name={workspace.branch ? "GitBranch" : "Folder"} size={16} color={props.theme.colors.foregroundMuted} />}
+    labels={showLabels ? workspace.labels : undefined}
     status={props.row.expanded ? undefined : workspace.indicator}
   />;
 }
@@ -349,29 +482,44 @@ function AgentRow({ reference, ...props }: RowProps & { reference: AgentRef }) {
 }
 
 function SidebarRow({
-  target, row, active, theme, layout, open, toggle, showMenu, togglePin, newWorkspace, icon, status,
-}: RowProps & { target: MenuTarget; icon: ReactNode; status?: SessionStatus }) {
+  target, row, active, selecting, checked, renaming, startAutomatic, theme, layout, open, toggle, showMenu, togglePin, newWorkspace, icon, status, labels, anchors,
+}: RowProps & { target: MenuTarget; icon: ReactNode; status?: SessionStatus; labels?: readonly string[] }) {
   const { t } = useTranslation(messages);
   const { label, reference } = target;
   const { colors } = theme;
   const rowHeight = layout.compact ? 44 : 32;
   const disclosureWidth = layout.compact ? 40 : 32;
   const indent = reference.kind === "agent" ? disclosureWidth + 8 : reference.kind === "project" ? 4 : 0;
-  const rowBackground = active ? colors.surface2 : colors.surface0;
+  const rowBackground = active || checked ? colors.surface2 : colors.surface0;
   const testID = "workspace-tree-" + reference.kind + "-" + reference.id;
   const projectRow = reference.kind === "project";
-  const menuButton = useRef<View>(null);
+  const longPressed = useRef(false);
+  const checkbox = selecting && reference.kind === "workspace";
+  const webEvents = Platform.OS === "web" && !selecting ? {
+    onContextMenu(event: ContextPress) {
+      event.preventDefault();
+      event.stopPropagation();
+      const anchor = anchors.get(reference.key);
+      if (anchor) showMenu(target, { anchor, point: clickPoint(event) });
+    },
+    onTouchStart() { longPressed.current = false; },
+    onTouchEnd(event: { preventDefault(): void }) {
+      if (longPressed.current) event.preventDefault();
+    },
+  } : {};
   function openMenu() {
-    if (menuButton.current) showMenu(target, { anchor: menuButton.current });
+    const anchor = anchors.get(reference.key);
+    if (anchor) showMenu(target, { anchor });
   }
   const [hovered, setHovered] = useState(false);
   const hoverEnabled = layout.platform === "web" && !layout.compact;
-  const shortcuts = hoverEnabled && hovered;
+  const shortcuts = hoverEnabled && hovered && !selecting;
   const disclosure = <Icon name={row.expanded ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} />;
 
   return (
     <View
       testID={testID}
+      {...webEvents}
       onPointerEnter={hoverEnabled ? (event) => {
         if (event.nativeEvent.pointerType === "mouse") setHovered(true);
       } : undefined}
@@ -398,13 +546,18 @@ function SidebarRow({
           : <View style={{ width: disclosureWidth }} />
       )}
       <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={label}
+        accessibilityRole={checkbox ? "checkbox" : "button"}
+        accessibilityLabel={labels?.length ? [label, ...labels].join(", ") : label}
+        aria-checked={checkbox ? checked : undefined}
+        disabled={selecting && reference.kind === "agent"}
         aria-expanded={projectRow ? row.expanded : undefined}
-        aria-selected={projectRow ? undefined : active}
+        aria-selected={projectRow || selecting ? undefined : active}
         testID={testID + "-open"}
-        onPress={projectRow ? toggle : open}
-        onLongPress={openMenu}
+        onPress={projectRow ? toggle : (event) => {
+          const modifiers = event.nativeEvent as { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean };
+          open(!!modifiers.shiftKey && !modifiers.ctrlKey && !modifiers.metaKey);
+        }}
+        onLongPress={selecting ? undefined : () => { longPressed.current = true; openMenu(); }}
         style={({ pressed }) => ({
           flex: 1, minWidth: 0, minHeight: rowHeight,
           alignItems: "center", flexDirection: "row", gap: ROW_ICON_GAP,
@@ -416,7 +569,8 @@ function SidebarRow({
           <>
             {projectRow && (row.expandable ? disclosure : <View style={{ width: 13 }} />)}
             <View style={{ position: "relative", width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
-              {icon}
+              {checkbox ? <Icon name={checked ? "SquareCheck" : "Square"} size={16}
+                color={checked ? colors.accent : colors.foregroundMuted} /> : icon}
               {status && status !== "done" && <StatusMark status={status} theme={theme}
                 backgroundColor={pressed ? colors.surface2 : rowBackground} />}
             </View>
@@ -429,6 +583,9 @@ function SidebarRow({
             >
               {label}
             </Text>
+            {!!labels?.length && <WorkspaceLabels labels={labels} hostId={reference.hostId} theme={theme} minimal={shortcuts || renaming} />}
+            {renaming && <ActivityIndicator testID={testID + "-renaming"} size="small" color={colors.accent}
+              accessibilityLiveRegion="polite" accessibilityLabel={t("renaming")} />}
             {target.pinned && !shortcuts && <Icon name="Pin" size={12} color={colors.foregroundMuted} />}
           </>
         )}
@@ -440,16 +597,19 @@ function SidebarRow({
         <>
           <QuickButton label={t(target.pinned ? "unpin" : "pin")} icon={target.pinned ? "PinOff" : "Pin"}
             theme={theme} onPress={() => togglePin(target)} testID={testID + "-quick-pin"} />
-          <QuickButton label={t("rename")} icon="Pencil" theme={theme}
+          <QuickButton label={t("rename")} icon="Pencil" theme={theme} disabled={renaming}
             onPress={() => showMenu(target, "manual")} testID={testID + "-quick-rename"} />
-          <QuickButton label={t("aiRename")} icon="Sparkles" theme={theme}
-            onPress={() => showMenu(target, "ai")} testID={testID + "-quick-ai-rename"} />
+          <QuickButton label={t("aiRename")} icon="Sparkles" theme={theme} disabled={renaming}
+            onPress={() => startAutomatic(target)} testID={testID + "-quick-ai-rename"} />
           {target.canArchive && <QuickButton label={t("archive")} icon="Archive" theme={theme}
             onPress={() => showMenu(target, "archive")} testID={testID + "-quick-archive"} />}
         </>
       ))}
-      <Pressable
-        ref={menuButton}
+      {!selecting && <Pressable
+        ref={(button) => {
+          if (button) anchors.set(reference.key, button);
+          else anchors.delete(reference.key);
+        }}
         accessibilityRole="button"
         accessibilityLabel={t("menu", { name: label })}
         testID={testID + "-menu"}
@@ -459,22 +619,25 @@ function SidebarRow({
           borderRadius: 5, backgroundColor: pressed ? colors.surface2 : undefined,
         })}
       >
-        <Icon name="Ellipsis" size={16} color={colors.foregroundMuted} />
-      </Pressable>
+        <Icon name="EllipsisVertical" size={16} color={colors.foregroundMuted} />
+      </Pressable>}
     </View>
   );
 }
 
-function QuickButton({ label, icon, theme, onPress, testID }: {
+function QuickButton({ label, icon, theme, onPress, testID, disabled }: {
   label: string;
   icon: string;
   theme: PluginSidebarViewProps["theme"];
   onPress(): void;
   testID: string;
+  disabled?: boolean;
 }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={label} testID={testID} onPress={onPress}
+    disabled={disabled} aria-disabled={disabled}
     style={({ pressed }) => ({
       width: 25, height: 28, alignItems: "center", justifyContent: "center", borderRadius: 4,
+      opacity: disabled ? 0.4 : 1,
       backgroundColor: pressed ? theme.colors.surface2 : undefined,
     })}>
     <Icon name={icon} size={14} color={theme.colors.foregroundMuted} />

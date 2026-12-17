@@ -2,11 +2,88 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { groupRefs, hostKey, visibleRows, withHostHeaders, workspaceLabel, type HostHeader } from "../client/tree";
 import { EMPTY_FILTERS, filterTree, type FilterIndex } from "../client/filter";
+import { labelChoices, labelHue } from "../client/labels";
 import { aggregateGroupStatuses, isAgentActive, sessionStatus, type SessionStatus } from "../client/status";
+import { archiveSelected, selectWorkspace } from "../client/selection";
+import type { PluginPaseoApi, WorkspaceRef } from "@getpaseo/plugin/client";
 
 function ref<Kind extends "project" | "workspace" | "agent">(kind: Kind, id: string, hostId = "one") {
   return { kind, id, hostId, key: hostId + "/" + kind + "/" + id };
 }
+
+test("ranges use the visible host order and retain hidden selections", () => {
+  const a = ref("workspace", "same", "one");
+  const b = ref("workspace", "two");
+  const c = ref("workspace", "same", "other");
+  const order = [a, b, c];
+  const start = selectWorkspace(null, c, true, order);
+  const range = selectWorkspace(start, a, true, order);
+  assert.deepEqual([...range.refs.keys()], [c.key, a.key, b.key]);
+  const hidden = selectWorkspace(start, a, true, [a, b]);
+  assert.deepEqual([...hidden.refs.values()], [c, a]);
+  assert.deepEqual([...selectWorkspace(hidden, a, false, [a]).refs.values()], [c]);
+});
+
+test("archive checks host and live activity again and only retries remaining workspaces", async () => {
+  const rows = ["ok", "offline", "gone", "busy", "started", "failure"].map((host) => ref("workspace", "w", host));
+  const selection = { anchor: rows[0].key, refs: new Map(rows.map((row) => [row.key, row])) };
+  let retry = false;
+  let started = false;
+  const calls: string[] = [];
+  const workspaces = {
+    ref({ id, hostId }: WorkspaceRef) {
+      return {
+        async refresh() {
+          if (!retry && hostId === "gone") return null;
+          if (!retry && hostId === "started") started = true;
+          return { id, status: !retry && hostId === "busy" ? "running" : "done" };
+        },
+        async archive() {
+          calls.push(hostId);
+          if (!retry && hostId === "failure") throw new Error("failed");
+          return { workspaceId: id, error: null };
+        },
+      };
+    },
+  } as unknown as PluginPaseoApi["workspaces"];
+  const first = await archiveSelected(selection, workspaces, ({ hostId }) => {
+    if (hostId === "offline") return "offline";
+    if (hostId === "started" && started) return "busyWorkspace";
+  });
+  assert.deepEqual(calls, ["ok", "failure"]);
+  assert.deepEqual([...first.errors.values()], ["offline", "unavailable", "busyWorkspace", "busyWorkspace", "archiveError"]);
+  retry = true;
+  const result = await archiveSelected({ ...selection, refs: first.remaining }, workspaces, () => undefined);
+  assert.equal(result.remaining.size, 0);
+  assert.deepEqual(calls.slice(2), rows.slice(1).map((row) => row.hostId));
+});
+
+test("batch archive protects background work even when an unread error masks activity", async () => {
+  const row = ref("workspace", "w");
+  const selection = selectWorkspace(null, row, false, [row]);
+  const failed = { status: "error", attentionReason: "error", requiresAttention: true } as const;
+  const calls: string[] = [];
+  const workspaces = { ref: () => ({
+    refresh: async () => ({ id: row.id, status: "failed" }),
+    archive: async () => { calls.push(row.id); return { workspaceId: row.id }; },
+  }) } as unknown as PluginPaseoApi["workspaces"];
+  for (const work of [
+    { backgroundWork: { count: 1 } },
+    { backgroundWork: { count: 1, runningCount: 1 }, waitingOn: 0 },
+    { backgroundWork: { count: 1, runningCount: 0 }, waitingOn: 1 },
+  ]) {
+    const agent = { ...failed, ...work };
+    assert.equal(sessionStatus(agent), "failed");
+    const result = await archiveSelected(selection, workspaces, () => isAgentActive(agent) ? "busyWorkspace" : undefined);
+    assert.equal(result.errors.get(row.key), "busyWorkspace");
+    assert.ok(result.remaining.has(row.key));
+  }
+  assert.deepEqual(calls, []);
+  assert.ok(isAgentActive({ ...failed, pendingPermissions: [{}] }));
+  assert.ok(!isAgentActive({ ...failed, backgroundWork: { count: 2, runningCount: 0 } }));
+  await archiveSelected(selection, workspaces, () => isAgentActive(failed) ? "busyWorkspace" : undefined);
+  assert.deepEqual(calls, [row.id]);
+});
 
 test("workspace labels preserve the branch and append only a populated title", () => {
   const workspace = { branch: "feature/payment", title: "支付重试", directory: "D:\\checkout\\gateway", name: "legacy" };
@@ -83,6 +160,7 @@ test("text and selected project, host, provider, and status filter the same sess
     agents: new Map([[localWorkspace.key, [codex, claude]], [remoteWorkspace.key, [remoteCodex]]]),
   };
   const index: FilterIndex = {
+    workspaceLabels: new Map([[localWorkspace.key, ["QA"]], [remoteWorkspace.key, ["Release"]]]),
     projectText: new Map([[localProject.key, "Laptop Gateway"], [remoteProject.key, "Build Gateway"]]),
     workspaceText: new Map([[localWorkspace.key, "Release"], [remoteWorkspace.key, "Release"]]),
     session: new Map([
@@ -92,7 +170,7 @@ test("text and selected project, host, provider, and status filter the same sess
     ]),
   };
   const combined = filterTree(tree, {
-    hosts: ["laptop"], projects: [localProject.key, remoteProject.key], providers: ["codex"], statuses: ["running"],
+    hosts: ["laptop"], projects: [localProject.key, remoteProject.key], providers: ["codex"], statuses: ["running"], labels: ["qa"],
   }, "GATEWAY release Redis", index);
   const expanded = visibleRows(combined.projects, combined.workspaces, combined.agents, new Set(), new Set(), new Set());
   assert.deepEqual(expanded.map((row) => row.ref.key), [localProject.key, localWorkspace.key, codex.key]);
@@ -100,6 +178,26 @@ test("text and selected project, host, provider, and status filter the same sess
   assert.deepEqual(filterTree(tree, { ...EMPTY_FILTERS, providers: ["codex"], statuses: ["failed"] }, "", index).projects, []);
   const collapsed = visibleRows(combined.projects, combined.workspaces, combined.agents, new Set(), new Set(), new Set([localWorkspace.key]));
   assert.deepEqual(collapsed.map((row) => row.ref.key), [localProject.key, localWorkspace.key]);
+});
+
+test("label filters merge host names, match any selection and include empty workspaces", () => {
+  const p = ref("project", "one");
+  const q = ref("project", "two", "remote");
+  const a = ref("workspace", "same");
+  const b = ref("workspace", "same", "remote");
+  const empty = ref("workspace", "empty");
+  const tree = { projects: [p, q], workspaces: new Map([[p.key, [a, empty]], [q.key, [b]]]), agents: new Map() };
+  const index = { projectText: new Map(), session: new Map(), workspaceText: new Map(),
+    workspaceLabels: new Map([[a.key, ["In  Progress", "Hot"]], [b.key, ["in progress"]], [empty.key, [" "]]]) };
+  const filtered = (labels: string[], query = "") => filterTree(tree, { ...EMPTY_FILTERS, labels }, query, index);
+  assert.deepEqual(labelChoices(["In  Progress", " in progress ", " "]), [{ key: "in progress", name: "In Progress" }]);
+  assert.equal(labelHue("In  Progress"), labelHue(" IN progress "));
+  assert.deepEqual(filtered(["in progress"]).projects, [p, q]);
+  assert.deepEqual(filtered([""]).workspaces.get(p.key), [empty]);
+  assert.deepEqual(filtered(["hot", ""]).workspaces.get(p.key), [a, empty]);
+  assert.deepEqual(filtered(["hot", ""]).projects, [p]);
+  assert.deepEqual(filtered(["hot"], "progress").workspaces.get(p.key), [a]);
+  assert.deepEqual(filtered(["missing"]).projects, []);
 });
 
 test("session indicators distinguish unread errors, permission requests, and background activity", () => {

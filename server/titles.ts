@@ -1,11 +1,12 @@
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { RenameRequest, SuggestRequest, TitleFailure, TitleRequest } from "../shared/titles";
+import { randomUUID } from "node:crypto";
+import { titleKey, type RenameRequest, type SuggestRequest, type TitleFailure, type TitleRequest } from "../shared/titles";
 import { readConversation } from "./conversation";
 import { generateTitle } from "./generation";
 
 type Paseo = PluginHandlerContext["paseo"];
 
-const SUGGEST_TIMEOUT_MS = 26_000; // Daemon plugin RPC deadline is 30 seconds.
+const SUGGEST_TIMEOUT_MS = 26_000;
 const RENAME_TIMEOUT_MS = 8_000;
 const failure = (error: TitleFailure["error"]): TitleFailure => ({ ok: false, error });
 
@@ -63,13 +64,36 @@ export async function updateAgentTitle(id: string, title: string, signal: AbortS
 
 export function createTitleService(deps = { generateTitle, updateAgentTitle }) {
   const lifetime = new AbortController();
-  const generating = new Set<string>();
-  const saving = new Set<string>();
+  type Lock = { mode: "manual" | "ai"; write?: Promise<unknown> };
+  const locks = new Map<string, Lock>();
+  type Result = TitleFailure | { ok: true };
+  const jobs = new Map<string, Promise<Result>>();
+  const listeners = new Set<(keys: string[]) => Promise<void>>();
+  const expiry = new Set<ReturnType<typeof setTimeout>>();
+
+  function publish() {
+    const keys = Array.from(locks.keys()).filter((key) => locks.get(key)?.mode === "ai");
+    for (const listener of listeners) void listener(keys).catch(() => listeners.delete(listener));
+  }
+
+  function releaseLock(key: string, lock: Lock) {
+    function unlock() {
+      locks.delete(key);
+      if (lock.mode === "ai") publish();
+    }
+    // A timeout stops the caller waiting. The SDK write may still reach the
+    // daemon, so retain ownership until that same write resolves or rejects.
+    if (lock.write) void lock.write.then(unlock, unlock);
+    else unlock();
+  }
+
+  function watch(signal: AbortSignal, push: (keys: string[]) => Promise<void>) {
+    listeners.add(push);
+    signal.addEventListener("abort", () => listeners.delete(push), { once: true });
+    publish();
+  }
 
   async function suggest(paseo: Paseo, input: SuggestRequest) {
-    const key = input.target.kind + ":" + input.target.id;
-    if (generating.has(key)) return failure("busy");
-    generating.add(key);
     const deadline = Date.now() + SUGGEST_TIMEOUT_MS;
     const { signal, release } = operationSignal(lifetime.signal, SUGGEST_TIMEOUT_MS);
     try {
@@ -94,38 +118,90 @@ export function createTitleService(deps = { generateTitle, updateAgentTitle }) {
       return failure(signal.aborted ? "timeout" : "generationFailed");
     } finally {
       release();
-      generating.delete(key);
     }
   }
 
-  async function rename(paseo: Paseo, input: RenameRequest) {
+  async function save(paseo: Paseo, input: RenameRequest, lock: Lock) {
     const { id, kind } = input.target;
     const next = input.title?.trim() || null;
     if ((kind === "agent" && !next) || (next && /[\u0000-\u001f\u007f]/u.test(next))) {
       return failure("invalidTitle");
     }
-    const key = kind + ":" + id;
-    if (saving.has(key)) return failure("busy");
-    saving.add(key);
     const { signal, release } = operationSignal(lifetime.signal, 12_000);
     try {
       const target = await untilAborted(readTarget(paseo, input), signal);
       if (!target.ok) return target;
       if (target.title === next) return { ok: true as const };
       if (signal.aborted) return failure("saveFailed");
-      if (kind === "agent" && next) {
-        await deps.updateAgentTitle(id, next, signal);
-      } else {
-        await paseo.workspaces.ref(id).setTitle(next);
-      }
+      lock.write = kind === "agent" && next
+        ? deps.updateAgentTitle(id, next, signal)
+        : paseo.workspaces.ref(id).setTitle(next);
+      await untilAborted(lock.write, signal);
       return { ok: true as const };
     } catch {
-      return failure("saveFailed");
+      return failure(signal.aborted && lock.write ? "connection" : "saveFailed");
     } finally {
       release();
-      saving.delete(key);
     }
   }
 
-  return { suggest, rename, dispose: () => lifetime.abort() };
+  async function rename(paseo: Paseo, input: RenameRequest) {
+    const key = titleKey(input.hostId, input.target);
+    if (locks.has(key)) return failure("busy");
+    const lock: Lock = { mode: "manual" };
+    locks.set(key, lock);
+    try {
+      return await save(paseo, input, lock);
+    } finally {
+      releaseLock(key, lock);
+    }
+  }
+
+  function start(paseo: Paseo, input: SuggestRequest) {
+    const key = titleKey(input.hostId, input.target);
+    if (locks.has(key)) return failure("busy");
+    const lock: Lock = { mode: "ai" };
+    locks.set(key, lock);
+    const jobId = randomUUID();
+    const job = suggest(paseo, input).then(async (result) => {
+      if (!result.ok) return result;
+      return save(paseo, { ...input, title: result.title }, lock);
+    }).finally(() => {
+      releaseLock(key, lock);
+      if (!jobs.has(jobId)) return;
+      const timer = setTimeout(() => {
+        jobs.delete(jobId);
+        expiry.delete(timer);
+      }, 60_000);
+      timer.unref();
+      expiry.add(timer);
+    });
+    jobs.set(jobId, job);
+    publish();
+    return { ok: true as const, jobId };
+  }
+
+  async function wait(jobId: string) {
+    const job = jobs.get(jobId);
+    if (!job) return failure("unavailable");
+    // Generation and saving together can outlast the daemon's 30-second RPC deadline.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([job, new Promise<{ pending: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ pending: true }), 20_000);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function dispose() {
+    lifetime.abort();
+    listeners.clear();
+    jobs.clear();
+    for (const timer of expiry) clearTimeout(timer);
+    expiry.clear();
+  }
+
+  return { start, wait, watch, rename, dispose };
 }

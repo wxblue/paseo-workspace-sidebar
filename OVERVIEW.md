@@ -1,9 +1,24 @@
-Workspace Sidebar groups Paseo sessions under their workspaces and projects. Workspace rows show the branch or folder name, followed by the workspace title in parentheses when present. Select **Workspaces and sessions** under **Settings → Sidebar → Sidebar view**.
+Workspace Sidebar groups agent sessions by host, project and workspace. Each workspace has its own row, even with a single session. It shows the branch or folder name followed by the optional workspace title. Collapsing a workspace, project or host keeps its most urgent status visible.
 
-With multiple hosts, each host has its own section. Right-click or long-press a host heading to choose its background color on this device. Select Blue to restore the default.
+## Setup
 
-Search the sidebar by project, workspace, branch, or session, and filter by host, project, provider, or session status. Session rows show the provider icon and a live status mark. A collapsed workspace shows the same aggregate status as Paseo's default sidebar.
+Requires Paseo 0.20.0 or later. Select **Workspaces and sessions** in **Settings → Sidebar → Sidebar view**. The host needs npm for Git installation and the Paseo CLI for session renaming and project removal.
 
-Hover over a workspace or session to pin it within its group, rename it, or open archive confirmation. The **…** menu also includes AI rename. For a workspace with several sessions, select the conversation to use. Clear a workspace title to show only its branch or folder name.
+## Using the sidebar
 
-Requires Paseo 0.20.0 or later. AI rename sends the 10 most recent substantive user messages from the selected conversation (up to 3,000 characters in total) to a provider selected by the host's metadata generation settings. Session rename uses the Paseo CLI on the daemon serving the sidebar contribution. Rename actions are scoped to that daemon.
+- Search by project, branch, workspace, session or label. Combine filters for hosts, projects, providers, status and labels. Selected labels match any of the names across hosts. **Unlabelled** includes workspaces without labels.
+- Click **⋮**, right-click or long-press a row to open its menu. Copy paths and branch names, assign labels, pin items or rename them. Clear the workspace title to show only the branch or folder. Right-click or long-press a host heading to change its color.
+- Choose **Select** on a workspace or Shift-click to start selecting across projects and hosts. Shift-click again to select a visible range. Archive confirmation includes hidden selections. Active workspaces are skipped and remaining items can be retried.
+- **Remove project** archives the project's workspaces and sessions, stops running agents and closes terminals. Check the host, path and affected counts before confirming. A changed workspace or session list requires a new confirmation. Files remain on disk.
+
+## Label sync and local access
+
+Opening the sidebar automatically starts a subscription to the label catalog on the host running this plugin. This keeps names, colors and label filters in sync, even when the filter panel is closed. Your device remembers label filters, label visibility and host colors.
+
+The plugin SDK supports assigning labels. For catalog operations, the plugin server uses Paseo's official Node client. It reads the daemon address and local credential from `paseo.pid` and `local-credential` in the Paseo home directory. This credential grants daemon access. The plugin uses it only for local label operations over TCP loopback. It checks the daemon identity before authentication and after connecting. The credential stays on that host and is never sent to the sidebar, AI providers or other hosts.
+
+**Filter → Manage labels** lets you rename, recolor or delete a label across workspaces on the displayed host. Check the affected workspace count before confirming deletion. These operations use short-lived connections. The subscription ends when the view unmounts or the plugin unloads. If the catalog is unavailable, you can still assign and filter labels, with colors derived from their names.
+
+## AI rename
+
+Renaming and project removal are limited to the host serving the sidebar. **AI rename** uses the selected session's 10 most recent substantive user messages, up to 3,000 characters in total. It sends them to the host's metadata model provider, which may be external. Choose the source session if a workspace has several. Generation and saving run in the background. A spinner marks the row until the operation finishes. Failures can be retried. The plugin saves workspace titles through the SDK and session names through the Paseo CLI.

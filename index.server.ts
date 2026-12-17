@@ -1,10 +1,22 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { renameTitle, suggestTitle } from "./shared/titles";
+import { activeRenames, renameTitle, startAutoRename, waitAutoRename } from "./shared/titles";
 import { createTitleService } from "./server/titles";
+import { removeRegisteredProject } from "./server/projects";
+import { removeProject } from "./shared/projects";
+import { createLabelService } from "./server/labels";
+import { manageLabel, watchLabels } from "./shared/labels";
 
 export default function contribute(server: PluginServerContext) {
   const titles = createTitleService();
-  server.handle(suggestTitle, (input, { paseo }) => titles.suggest(paseo, input));
+  const labels = createLabelService();
+  server.handle(manageLabel, labels.manage);
+  // Resolving an async subscription handler closes it. Keep the observer
+  // alive until Paseo cancels this subscriber's signal.
+  server.handle(watchLabels, (_, context) => { void labels.watch(context); });
+  server.handle(removeProject, removeRegisteredProject);
+  server.handle(startAutoRename, (input, { paseo }) => titles.start(paseo, input));
+  server.handle(waitAutoRename, ({ jobId }) => titles.wait(jobId));
+  server.handle(activeRenames, (_, { signal, push }) => titles.watch(signal, push));
   server.handle(renameTitle, (input, { paseo }) => titles.rename(paseo, input));
-  return titles.dispose;
+  return () => { labels.dispose(); titles.dispose(); };
 }

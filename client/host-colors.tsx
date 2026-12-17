@@ -1,6 +1,7 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { useTranslation, type PluginSidebarViewProps, type SettingsState } from "@getpaseo/plugin/client";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { Popover, useCompact } from "./popover";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { messages } from "./messages";
@@ -31,13 +32,15 @@ export function hostBackground(theme: Theme, color: HostColor) {
   return dark ? `hsl(${hues[color]}, 31%, 22%)` : `hsl(${hues[color]}, 64%, 92%)`;
 }
 
-export function HostColorPicker({ host, settings, theme, close }: {
+export function HostColorPicker({ host, settings, theme, close, anchor }: {
+  anchor: View;
   host: HostHeader;
   settings: ColorSettings;
   theme: Theme;
   close(): void;
 }) {
   const { t } = useTranslation(messages);
+  const compact = useCompact();
   const current = selectedColor(settings, host.hostId);
   async function choose(color: HostColor) {
     if (settings.status !== "ready" || settings.saving) return;
@@ -49,18 +52,17 @@ export function HostColorPicker({ host, settings, theme, close }: {
   }
 
   return (
-    <Modal title={t("hostColor", { name: host.label })} open
-      onOpenChange={(open) => { if (!open && !settings.saving) close(); }}>
-      <Modal.Content contentContainerStyle={{ gap: 8 }}>
+    <Popover title={t("hostColor", { name: host.label })} anchor={anchor} theme={theme} width={245}
+      preferredHeight={370} onClose={() => { if (!settings.saving) close(); }}>
         {colors.map((color) => (
           <Pressable key={color} testID={"workspace-host-color-" + color}
             accessibilityRole="radio" aria-checked={current === color}
             disabled={settings.status !== "ready" || settings.saving} onPress={() => void choose(color)}
             style={({ pressed }) => ({
-              flexDirection: "row", alignItems: "center", minHeight: 44, borderRadius: 8,
-              paddingHorizontal: 14, backgroundColor: hostBackground(theme, color), opacity: pressed ? 0.75 : 1,
+              flexDirection: "row", alignItems: "center", minHeight: compact ? 42 : 30, borderRadius: 5,
+              paddingHorizontal: 9, backgroundColor: hostBackground(theme, color), opacity: pressed ? 0.75 : 1,
             })}>
-            <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: fontSize(theme, "base", 14) }}>
+            <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: fontSize(theme, "sm", 13) }}>
               {t(`hostColors.${color}`)}
             </Text>
             {current === color && <Icon name="Check" size={16} color={theme.colors.foreground} />}
@@ -68,12 +70,11 @@ export function HostColorPicker({ host, settings, theme, close }: {
         ))}
         {(settings.saveError || settings.status === "error" || settings.status === "invalid") && (
           <View accessibilityRole="alert">
-            <Text style={{ color: theme.colors.statusDanger }}>
+            <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.statusDanger }}>
               {t(settings.saveError ? "hostColorFailed" : "hostColorUnavailable")}
             </Text>
           </View>
         )}
-      </Modal.Content>
-    </Modal>
+    </Popover>
   );
 }

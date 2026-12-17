@@ -12,6 +12,10 @@ const run = promisify(execFile);
 const plugin = fileURLToPath(new URL("../../", import.meta.url));
 const provider = "sidebar-test-provider";
 const pluginId = "paseo-workspace-sidebar";
+// Point at an npm CLI entry to run the same suite against another Paseo version.
+const cliEntry = process.env.SIDEBAR_TEST_CLI;
+const executable = cliEntry ? process.execPath : "paseo";
+const prefix = cliEntry ? [cliEntry] : [];
 
 async function loopbackAddress() {
   const socket = createServer();
@@ -31,7 +35,7 @@ export async function startHost(t, label, primary) {
   }
   env.PASEO_HOME = home;
   async function cli(...args) {
-    const result = await run("paseo", [...args, "--home", home], {
+    const result = await run(executable, [...prefix, ...args, "--home", home], {
       cwd: root, env, windowsHide: true, timeout: 90000,
     });
     return result.stdout;
@@ -75,7 +79,7 @@ export async function startHost(t, label, primary) {
     await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 300 });
   });
   // Descendant processes can keep the launcher's output pipes open on Windows.
-  const launcher = spawn("paseo", ["daemon", "start", "--timeout", "60", "--home", home], {
+  const launcher = spawn(executable, [...prefix, "daemon", "start", "--timeout", "60", "--home", home], {
     cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "inherit"], timeout: 90000,
   });
   const [code] = await once(launcher, "exit");
@@ -93,11 +97,13 @@ export async function startHost(t, label, primary) {
   async function workspace(name, branch, title) {
     const path = join(root, name);
     await mkdir(path);
-    await run("git", ["init", "--initial-branch", branch], { cwd: path, windowsHide: true });
-    await run("git", [
-      "-c", "user.name=Demo", "-c", "user.email=demo@example.org",
-      "commit", "--allow-empty", "--no-gpg-sign", "-m", "Initialize demo branch",
-    ], { cwd: path, windowsHide: true });
+    if (branch) {
+      await run("git", ["init", "--initial-branch", branch], { cwd: path, windowsHide: true });
+      await run("git", [
+        "-c", "user.name=Demo", "-c", "user.email=demo@example.org",
+        "commit", "--allow-empty", "--no-gpg-sign", "-m", "Initialize demo branch",
+      ], { cwd: path, windowsHide: true });
+    }
     const { workspaceId } = await json("workspace", "create", "--isolation", "local", "--path", path, "--title", title);
     return workspaceId;
   }
@@ -106,5 +112,11 @@ export async function startHost(t, label, primary) {
       "--title", title, "--wait-timeout", "30s");
     return agentId;
   }
-  return { label, serverId: status.serverId, address, origin: "http://" + address, workspace, session, json };
+  async function startBusySession(workspaceId) {
+    const { agentId } = await json("run", "Hold archive test", "--provider", provider, "--workspace", workspaceId,
+      "--title", "Archive test", "--no-wait");
+    return { agentId, finish: () => writeFile(join(home, "finish-archive-test"), "") };
+  }
+  const releaseRename = () => writeFile(join(home, "finish-rename-test"), "");
+  return { label, serverId: status.serverId, address, origin: "http://" + address, workspace, session, json, startBusySession, releaseRename, root };
 }

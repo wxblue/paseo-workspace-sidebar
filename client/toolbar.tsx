@@ -1,19 +1,32 @@
 import {
-  useAgents, useProject, useTranslation, type PluginHostSummary, type PluginSidebarViewProps, type ProjectRef,
+  useAgents, useProject, useTranslation, useWorkspaces, type PluginHostSummary, type PluginSidebarViewProps, type ProjectRef,
 } from "@getpaseo/plugin/client";
-import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
-import { useState, type ReactNode } from "react";
+import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { useContext, useRef, useState, type ReactNode } from "react";
+import { Popover } from "./popover";
 import { Pressable, Text, View } from "react-native";
 import { EMPTY_FILTERS, type SidebarFilters } from "./filter";
 import { messages } from "./messages";
+import { labelChoices } from "./labels";
+import { Catalog, LabelDot } from "./label-display";
+import { LabelManager } from "./label-manager";
 import { SESSION_STATUSES } from "./status";
 import { fontSize } from "./theme";
 
 type Theme = PluginSidebarViewProps["theme"];
+interface LabelControls {
+  retryCatalog(): void;
+  retryMigration?: () => void;
+  showLabels: boolean;
+  toggleLabels(): void;
+  savingLabels: boolean;
+}
 
 export function SidebarToolbar({
-  theme, compact, query, setQuery, hosts, projects, filters, setFilters,
-}: {
+  theme, compact, query, setQuery, hosts, projects, filters, setFilters, open, setOpen, ...labelControls
+}: LabelControls & {
+  open: boolean;
+  setOpen(value: boolean): void;
   theme: Theme;
   compact: boolean;
   query: string;
@@ -25,7 +38,7 @@ export function SidebarToolbar({
 }) {
   const { t } = useTranslation(messages);
   const { colors } = theme;
-  const [open, setOpen] = useState(false);
+  const filterButton = useRef<View>(null);
   const filtered = Object.values(filters).some((values) => values.length > 0);
   return (
     <>
@@ -57,6 +70,7 @@ export function SidebarToolbar({
           </Pressable>}
         </View>
         <Pressable
+          ref={filterButton}
           accessibilityRole="button"
           accessibilityLabel={t("filter")}
           aria-pressed={filtered}
@@ -71,13 +85,14 @@ export function SidebarToolbar({
           <Icon name="ListFilter" size={16} color={filtered ? colors.accent : colors.foregroundMuted} />
         </Pressable>
       </View>
-      {open && <FilterDialog theme={theme} hosts={hosts} projects={projects} filters={filters}
+      {open && <FilterDialog anchor={filterButton.current} {...labelControls} theme={theme} hosts={hosts} projects={projects} filters={filters}
         setFilters={setFilters} onClose={() => setOpen(false)} />}
     </>
   );
 }
 
-function FilterDialog({ hosts, projects, theme, filters, setFilters, onClose }: {
+function FilterDialog({ anchor, hosts, projects, theme, filters, setFilters, onClose, showLabels, toggleLabels, savingLabels, retryCatalog, retryMigration }: LabelControls & {
+  anchor: View | null;
   hosts: readonly PluginHostSummary[];
   projects: readonly ProjectRef[];
   theme: Theme;
@@ -88,6 +103,11 @@ function FilterDialog({ hosts, projects, theme, filters, setFilters, onClose }: 
   const { t } = useTranslation(messages);
   const providers = useAgents({ where: (agent) => !agent.background, groupBy: (agent) => agent.provider });
   const labels = new Map(hosts.map((host) => [host.serverId, host.label]));
+  const catalog = useContext(Catalog);
+  const [managing, setManaging] = useState(false);
+  const groups = useWorkspaces({ where: (workspace) => !workspace.background, groupBy: (workspace) => workspace.labels });
+  // Retain selected names when a host goes offline or the last assignment is removed.
+  const choices = labelChoices([...(catalog?.labels.map((label) => label.name) ?? []), ...groups.map((group) => group.key), ...filters.labels]);
   const filtered = Object.values(filters).some((values) => values.length > 0);
   function toggle<Key extends keyof SidebarFilters>(key: Key, value: SidebarFilters[Key][number]) {
     const selected: readonly string[] = filters[key];
@@ -95,9 +115,12 @@ function FilterDialog({ hosts, projects, theme, filters, setFilters, onClose }: 
     setFilters({ ...filters, [key]: next });
   }
 
+  if (managing && catalog) return <Popover title={t("manageLabels")} anchor={anchor} theme={theme} onClose={onClose} width={334}>
+    <LabelManager key={catalog.hostId} theme={theme} catalog={catalog} host={labels.get(catalog.hostId) || catalog.hostId}
+      back={() => setManaging(false)} />
+  </Popover>;
   return (
-    <Modal title={t("filter")} open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <Modal.Content>
+    <Popover title={t("filter")} anchor={anchor} theme={theme} onClose={onClose} width={334} preferredHeight={510}>
         {hosts.length > 0 && <FilterGroup title={t("hosts")} theme={theme}>
           {hosts.map(({ serverId, label }) => <Chip key={serverId} theme={theme}
             name={label || serverId} selected={filters.hosts.includes(serverId)}
@@ -108,6 +131,38 @@ function FilterDialog({ hosts, projects, theme, filters, setFilters, onClose }: 
             hostLabel={hosts.length > 1 ? labels.get(project.hostId) || project.hostId : undefined}
             selected={filters.projects.includes(project.key)} onPress={() => toggle("projects", project.key)} />)}
         </FilterGroup>}
+        <FilterGroup title={t("labels")} theme={theme}>
+          {choices.map(({ key, name }) => <Chip key={key} theme={theme} name={name}
+            leading={<LabelDot name={name} theme={theme} />} disabled={savingLabels}
+            selected={filters.labels.includes(key)} onPress={() => toggle("labels", key)}
+            testID={"workspace-filter-label-" + key} />)}
+          <Chip theme={theme} name={t("unlabelled")} disabled={savingLabels}
+            selected={filters.labels.includes("")} onPress={() => toggle("labels", "")}
+            testID="workspace-filter-unlabelled" />
+        </FilterGroup>
+        {retryMigration && <Pressable accessibilityRole="button" disabled={savingLabels} onPress={retryMigration}
+          testID="workspace-label-retry-save" style={{ paddingVertical: 6 }}>
+          <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.statusWarning }}>
+            {t("labelPreferenceError")} · {t("retry")}
+          </Text>
+        </Pressable>}
+        {catalog ? <Pressable accessibilityRole="button" onPress={() => setManaging(true)} testID="workspace-manage-labels"
+          style={{ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 30 }}>
+          <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.accent }}>{t("manageLabels")}</Text>
+          <Icon name="ChevronRight" size={14} color={theme.colors.accent} />
+        </Pressable> : <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text style={{ flex: 1, fontSize: fontSize(theme, "sm", 13), color: theme.colors.foregroundMuted }}>{t("labelFallback")}</Text>
+          <Pressable accessibilityRole="button" onPress={retryCatalog} testID="workspace-label-retry" style={{ padding: 6 }}>
+            <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.accent }}>{t("retry")}</Text>
+          </Pressable>
+        </View>}
+        <Pressable accessibilityRole="switch" aria-checked={showLabels} accessibilityLabel={t("showLabels")}
+          disabled={savingLabels} onPress={toggleLabels} testID="workspace-show-labels"
+          style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 36 }}>
+          <Icon name={showLabels ? "SquareCheck" : "Square"} size={16}
+            color={showLabels ? theme.colors.accent : theme.colors.foregroundMuted} />
+          <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.foreground }}>{t("showLabels")}</Text>
+        </Pressable>
         {providers.length > 0 && <FilterGroup title={t("providers")} theme={theme}>
           {providers.map(({ key }) => <Chip key={key} theme={theme}
             name={key} selected={filters.providers.includes(key)} onPress={() => toggle("providers", key)}
@@ -118,18 +173,17 @@ function FilterDialog({ hosts, projects, theme, filters, setFilters, onClose }: 
             name={t(`statuses.${status}`)} selected={filters.statuses.includes(status)}
             onPress={() => toggle("statuses", status)} testID={"workspace-filter-status-" + status} />)}
         </FilterGroup>
-        {filtered && <Pressable accessibilityRole="button" onPress={() => setFilters(EMPTY_FILTERS)}
+        {filtered && <Pressable accessibilityRole="button" disabled={savingLabels && filters.labels.length > 0} onPress={() => setFilters(EMPTY_FILTERS)}
           testID="workspace-filter-reset" style={{ minHeight: 34, justifyContent: "center" }}>
-          <Text style={{ color: theme.colors.accent }}>{t("clearFilters")}</Text>
+          <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.accent }}>{t("clearFilters")}</Text>
         </Pressable>}
-      </Modal.Content>
-    </Modal>
+    </Popover>
   );
 }
 
 function FilterGroup({ title, theme, children }: { title: string; theme: Theme; children: ReactNode }) {
   return <View style={{ gap: 6 }}>
-    <Text accessibilityRole="header" style={{ color: theme.colors.foregroundMuted, fontWeight: "600" }}>{title}</Text>
+    <Text accessibilityRole="header" style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.foregroundMuted, fontWeight: "600" }}>{title}</Text>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>{children}</View>
   </View>;
 }
@@ -147,8 +201,10 @@ function ProjectChip({ project, theme, hostLabel, selected, onPress }: {
     testID={"workspace-filter-project-" + project.hostId + "-" + project.id} />;
 }
 
-function Chip({ theme, name, selected, testID, onPress }: {
+function Chip({ theme, name, selected, testID, onPress, leading, disabled }: {
   theme: Theme;
+  leading?: ReactNode;
+  disabled?: boolean;
   name: string;
   selected: boolean;
   testID: string;
@@ -157,13 +213,15 @@ function Chip({ theme, name, selected, testID, onPress }: {
   const { colors } = theme;
   return <Pressable
     accessibilityRole="checkbox" aria-checked={selected}
-    testID={testID} onPress={onPress}
+    testID={testID} onPress={onPress} disabled={disabled}
     style={{
+      flexDirection: "row", alignItems: "center", gap: 6,
       minHeight: 34, maxWidth: "100%", justifyContent: "center", paddingHorizontal: 9, borderRadius: 6,
       backgroundColor: selected ? colors.surface2 : colors.surface1,
       borderWidth: 1, borderColor: selected ? colors.accent : colors.border,
     }}
   >
-    <Text numberOfLines={1} style={{ color: selected ? colors.accent : colors.foreground }}>{name}</Text>
+    {leading}
+    <Text numberOfLines={1} style={{ fontSize: fontSize(theme, "sm", 13), flexShrink: 1, color: selected ? colors.accent : colors.foreground }}>{name}</Text>
   </Pressable>;
 }

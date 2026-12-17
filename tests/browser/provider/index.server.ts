@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { negotiateProviderCapabilities, type ProviderEvent } from "@getpaseo/plugin/server/provider";
 
@@ -25,6 +28,7 @@ export default function contribute(server: PluginServerContext) {
         "prompt.message", "prompt.output_schema", "permission.tool_policy", "session.archive",
       ]);
       const listeners = new Set<(event: ProviderEvent) => void>();
+      let firstCheckoutRename = true;
       function emit(event: ProviderEvent) {
         for (const listener of listeners) listener(event);
       }
@@ -62,8 +66,20 @@ export default function contribute(server: PluginServerContext) {
               emit({ type: "timeline.item", sessionId, item: { type: "user_message", id: randomUUID(), text, clientMessageId } });
               emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "turn", turnId } });
               emit({ type: "session.turn", sessionId, turnId, state: "started" });
-              emit({ type: "timeline.item", sessionId, item: { type: "assistant_message", id: randomUUID(), text: reply(text) } });
-              emit({ type: "session.turn", sessionId, turnId, state: "completed" });
+              const isRename = text.includes('{"userMessages":');
+              const complete = () => {
+                const fail = isRename && firstCheckoutRename && text.includes("Test checkout");
+                if (fail) firstCheckoutRename = false;
+                emit({ type: "timeline.item", sessionId, item: { type: "assistant_message", id: randomUUID(), text: fail ? "{}" : reply(text) } });
+                emit({ type: "session.turn", sessionId, turnId, state: "completed" });
+              };
+              if ((text === "Hold archive test" || isRename) && process.env.PASEO_HOME) {
+                // Accept the prompt now so the daemon can report the running turn.
+                const release = join(process.env.PASEO_HOME, isRename ? "finish-rename-test" : "finish-archive-test");
+                void waitForRelease(release).then(complete);
+              } else {
+                complete();
+              }
               break;
             }
             case "session.archive":
@@ -79,4 +95,9 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   return () => {};
+}
+
+async function waitForRelease(path: string) {
+  const deadline = Date.now() + 45000;
+  while (!existsSync(path) && Date.now() < deadline) await delay(100);
 }

@@ -1,8 +1,8 @@
 {
   "name": "paseo-workspace-sidebar",
   "private": true,
-  "version": "0.1.1",
-  "description": "Browse projects, workspaces, and agent sessions by host, with search, filters, live status, and AI renaming.",
+  "version": "0.2.0",
+  "description": "Browse projects, workspaces, and sessions by host, filter by label, rename with AI, and archive multiple workspaces.",
   "author": "wxblue",
   "license": "MIT",
   "repository": {
@@ -38,5 +38,8 @@
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "zod": "^4.4.3"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.20.0"
   }
 }

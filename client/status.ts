@@ -37,5 +37,10 @@ export function isWorking(status: SessionStatus) {
 }
 
 export function isAgentActive(agent: AgentActivity) {
-  return agent.status === "running" || agent.status === "initializing" || isWorking(sessionStatus(agent));
+  // An unread error can outrank ongoing work in the displayed status.
+  // Check each activity source independently before allowing an archive.
+  const background = agent.backgroundWork;
+  return agent.status === "running" || agent.status === "initializing"
+    || agent.attentionReason === "permission" || !!agent.pendingPermissions?.length
+    || (agent.waitingOn ?? 0) > 0 || (background?.runningCount ?? background?.count ?? 0) > 0;
 }

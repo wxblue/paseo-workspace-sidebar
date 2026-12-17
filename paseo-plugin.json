@@ -1,5 +1,6 @@
 {
   "id": "paseo-workspace-sidebar",
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]],
   "name": "Workspace Sidebar",
   "icon": "assets/icon.png",
   "media": [
@@ -8,7 +9,7 @@
     "assets/screenshots/en-US/ai-rename.png",
     "assets/screenshots/en-US/host-color.png"
   ],
-  "description": "Browse projects, workspaces, and agent sessions by host, with search, filters, live status, and AI renaming.",
+  "description": "Browse projects, workspaces, and sessions by host, filter by label, rename with AI, and archive multiple workspaces.",
   "translations": {
     "zh-CN": {
       "name": "工作区侧栏",
@@ -18,7 +19,7 @@
         "assets/screenshots/zh-CN/ai-rename.png",
         "assets/screenshots/zh-CN/host-color.png"
       ],
-      "description": "按主机分组浏览项目、工作区和会话，支持组合筛选、折叠状态提示和 AI 重命名。"
+      "description": "按主机分组浏览项目、工作区和会话，支持标签筛选、AI 重命名和工作区批量归档。"
     }
   },
   "requirements": {
