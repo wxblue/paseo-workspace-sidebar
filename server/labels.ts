@@ -1,9 +1,10 @@
 import type { DaemonClientCore } from "@getpaseo/client/node/lean";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
-import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { labelKey, type LabelCatalogEvent, type manageLabel } from "../shared/labels";
 
@@ -26,36 +27,70 @@ const instanceSchema = z.object({
   startedAt: z.string().datetime({ offset: true }),
   serverId: z.string().min(1),
   listen: z.string().min(1),
+  ownerEndpoint: z.string().min(1).optional(),
 });
+
+// Only use the dedicated endpoint recorded by this host's daemon. Never
+// interpret an arbitrary connection URL or retry a failed IPC connection on TCP.
+export async function validateOwnerEndpoint(home: string, endpoint: string) {
+  if (process.platform === "win32") {
+    return /^\\\\\.\\pipe\\paseo-owner-[a-f0-9]{32}$/.test(endpoint);
+  }
+  const uid = process.getuid?.();
+  if (uid === undefined || !isAbsolute(endpoint)) return false;
+  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
+  const directory = xdg && isAbsolute(xdg) ? join(xdg, "paseo") : join(tmpdir(), "paseo-" + uid);
+  const name = "owner-" + createHash("sha256").update(resolve(home)).digest("hex").slice(0, 16) + ".sock";
+  const preferred = join(directory, name);
+  const expected = Buffer.byteLength(preferred) <= 103 ? preferred : join("/tmp", "paseo-" + uid, name);
+  if (endpoint !== expected || Buffer.byteLength(endpoint) > 103) return false;
+  const [dir, socket] = await Promise.all([lstat(dirname(endpoint)), lstat(endpoint)]);
+  return dir.isDirectory() && dir.uid === uid && (dir.mode & 0o077) === 0
+    && socket.isSocket() && socket.uid === uid && (socket.mode & 0o077) === 0;
+}
 
 async function readInstance(home: string) {
   return instanceSchema.parse(JSON.parse(await readFile(join(home, "paseo.pid"), "utf8")));
 }
 
 type CreateClient = typeof import("@getpaseo/client/node/lean").createLeanHostClient;
+type CreateIpcClient = typeof import("paseo-ipc-client/node/lean").createLeanHostClient;
+type LabelClient = DaemonClientCore | ReturnType<CreateIpcClient>;
 
-export async function connectLabelClient(home: string, hostId: string, createClient: CreateClient) {
+export async function connectLabelClient(home: string, hostId: string, createClient: CreateClient, createIpc?: CreateIpcClient) {
   const instance = await readInstance(home);
-  const endpoint = localEndpoint(instance, hostId);
-  if (!endpoint) throw Error("No local endpoint");
+  if (instance.serverId !== hostId) throw Error("Wrong host");
+  const ipc = instance.ownerEndpoint;
+  const endpoint = ipc ?? localEndpoint(instance, hostId);
+  if (!endpoint || (ipc && !await validateOwnerEndpoint(home, ipc))) throw Error("No local endpoint");
   async function verifyInstance() {
     const current = await readInstance(home);
     if (current.pid !== instance.pid || current.startedAt !== instance.startedAt ||
-        current.listen !== instance.listen || current.serverId !== instance.serverId) {
+        current.listen !== instance.listen || current.serverId !== instance.serverId || current.ownerEndpoint !== ipc) {
       throw Error("Daemon instance changed");
     }
   }
-  const client = createClient(endpoint, {
-    clientId: "workspace-sidebar-" + randomUUID(), clientType: "cli",
+  const options = {
+    clientId: "workspace-sidebar-" + randomUUID(), clientType: "cli" as const,
     connectTimeoutMs: 4000, reconnect: { enabled: false },
-    localCredential: async () => {
-      const token = (await readFile(join(home, "local-credential"), "utf8")).trim();
-      // Match Paseo's local credential format. Never include the input in an error.
-      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw Error("Invalid local credential");
-      await verifyInstance();
-      return token;
-    },
-  });
+  };
+  let client: LabelClient;
+  if (ipc) {
+    const open = createIpc ?? (await import("paseo-ipc-client/node/lean")).createLeanHostClient;
+    await verifyInstance();
+    client = open(ipc, options);
+  } else {
+    client = createClient(endpoint, {
+      ...options,
+      localCredential: async () => {
+        const token = (await readFile(join(home, "local-credential"), "utf8")).trim();
+        // Match Paseo's local credential format. Never include the input in an error.
+        if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw Error("Invalid local credential");
+        await verifyInstance();
+        return token;
+      },
+    });
+  }
   try {
     await client.connect();
     await verifyInstance();
@@ -98,8 +133,8 @@ export async function applyLabel(client: Directory, { expected, action }: Reques
 export function createLabelService(open = connect) {
   let editing = false;
   let disposed = false;
-  const clients = new Set<DaemonClientCore>();
-  function release(client: DaemonClientCore) {
+  const clients = new Set<LabelClient>();
+  function release(client: LabelClient) {
     if (clients.delete(client)) return client.close().catch(() => {});
   }
   async function manage(input: Request, { paseo }: PluginHandlerContext): Promise<Result> {
@@ -121,7 +156,7 @@ export function createLabelService(open = connect) {
     }
   }
   async function watch({ paseo, signal, push }: PluginSubscriptionContext<LabelCatalogEvent | null>) {
-    let client: DaemonClientCore | undefined;
+    let client: LabelClient | undefined;
     function close() {
       signal.removeEventListener("abort", close);
       if (client) void release(client);

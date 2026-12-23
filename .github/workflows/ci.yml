@@ -7,6 +7,9 @@ permissions:
 
 jobs:
   check:
+    strategy:
+      matrix:
+        paseo: ["0.21.3", "0.22.3"]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -24,5 +27,5 @@ jobs:
       - name: Install browser and Paseo
         run: |
           npx playwright install --with-deps chromium
-          npm install --global @getpaseo/cli@0.21.3
+          npm install --global @getpaseo/cli@${{ matrix.paseo }}
       - run: npm run test:e2e

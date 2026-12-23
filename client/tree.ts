@@ -29,6 +29,18 @@ export function groupRefs<Ref>(
   return new Map(groups.map(({ key, items }) => [key, items]));
 }
 
+export function sortProjects(
+  projects: readonly ProjectRef[],
+  order: "dictionary" | "recent",
+  recent: ReadonlyMap<string, string>,
+) {
+  if (order === "dictionary") return projects;
+  const original = new Map(projects.map((project, index) => [project.key, index]));
+  return [...projects].sort((left, right) =>
+    (recent.get(right.key) ?? "").localeCompare(recent.get(left.key) ?? "")
+    || (original.get(left.key)! - original.get(right.key)!));
+}
+
 export function visibleRows(
   projects: readonly ProjectRef[],
   workspaces: Groups<WorkspaceRef>,

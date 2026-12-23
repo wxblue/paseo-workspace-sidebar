@@ -1,8 +1,8 @@
 {
   "name": "paseo-workspace-sidebar",
   "private": true,
-  "version": "0.2.0",
-  "description": "Browse projects, workspaces, and sessions by host, filter by label, rename with AI, and archive multiple workspaces.",
+  "version": "0.3.0",
+  "description": "Browse workspaces and sessions by host, sort projects by recent activity, filter by label, rename with AI, and archive in bulk.",
   "author": "wxblue",
   "license": "MIT",
   "repository": {
@@ -40,6 +40,7 @@
     "zod": "^4.4.3"
   },
   "dependencies": {
-    "@getpaseo/client": "0.20.0"
+    "@getpaseo/client": "0.20.0",
+    "paseo-ipc-client": "npm:@getpaseo/client@0.22.3"
   }
 }

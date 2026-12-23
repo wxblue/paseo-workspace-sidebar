@@ -27,7 +27,7 @@ import { SelectionBar } from "./selection-bar";
 import { messages } from "./messages";
 import { EMPTY_FILTERS, filterTree, type SidebarFilters } from "./filter";
 import { FilterResults } from "./filter-results";
-import { SidebarToolbar } from "./toolbar";
+import { SidebarToolbar, type ToolbarPanel } from "./toolbar";
 import { aggregateGroupStatuses, isAgentActive, isWorking, sessionStatus, type SessionStatus } from "./status";
 import { StatusMark } from "./status-mark";
 import { fontSize } from "./theme";
@@ -37,6 +37,9 @@ import { migrateFilters, type HostLabelChange } from "./labels";
 import { watchLabels, type LabelCatalog } from "../shared/labels";
 import { ClickPoint, CompactLayout, type Point } from "./popover";
 import { groupRefs, hostKey, visibleRows, withHostHeaders, workspaceLabel, type HostHeader, type TreeData, type TreeRow } from "./tree";
+import { sortProjects } from "./tree";
+import { projectActivity, projectSortPreferences, type ProjectSortOrder } from "./project-sort";
+import { useCompletedTurns } from "./activity";
 
 type RowProps = Pick<PluginSidebarViewProps, "theme" | "layout"> & {
   row: TreeRow;
@@ -97,7 +100,7 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
   const labelGroups = useWorkspaces({ where: (workspace) => !workspace.background, groupBy: (workspace) => workspace.labels });
   const colors = useSettings(hostColors);
   const [colorTarget, setColorTarget] = useState<{ host: HostHeader; anchor: View; point?: Point } | null>(null);
-  const [filterOpen, setFilterOpen] = useState(false);
+  const [toolbarPanel, setToolbarPanel] = useState<ToolbarPanel>(null);
   const anchors = useRef(new Map<string, View>()).current;
   const projects = useProjects({ orderBy: "displayName" });
   const workspaceGroups = useWorkspaces({
@@ -113,6 +116,10 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
       JSON.stringify([hostKey(workspace.hostId), workspace.indicator]),
     ],
   });
+  const activityWorkspaces = useWorkspaces({
+    where: (workspace) => !workspace.background,
+    groupBy: (workspace) => JSON.stringify([workspace.project.key, workspace.lastPromptAt]),
+  });
   const agentGroups = useAgents({
     where: (agent) => !agent.background,
     groupBy: (agent) => agent.workspace.key,
@@ -124,10 +131,15 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
     groupBy: (agent) => agent.workspace.key,
   });
   const workspaces = useMemo(() => groupRefs(workspaceGroups), [workspaceGroups]);
-  const groupStatuses = useMemo(() => aggregateGroupStatuses(activityGroups), [activityGroups]);
   const agents = useMemo(() => groupRefs(agentGroups), [agentGroups]);
+  const sortSettings = useSettings(projectSortPreferences);
+  const projectSort: ProjectSortOrder = sortSettings.status === "ready" ? sortSettings.values.order : "dictionary";
+  const turns = useCompletedTurns(projectSort === "recent");
+  const recentProjects = useMemo(() => projectActivity(activityWorkspaces, agents, turns), [activityWorkspaces, agents, turns]);
+  const orderedProjects = useMemo(() => sortProjects(projects, projectSort, recentProjects), [projects, projectSort, recentProjects]);
+  const groupStatuses = useMemo(() => aggregateGroupStatuses(activityGroups), [activityGroups]);
   const busyWorkspaces = useMemo(() => new Set(activeGroups.map(({ key }) => key)), [activeGroups]);
-  const tree = useMemo(() => ({ projects, workspaces, agents }), [projects, workspaces, agents]);
+  const tree = useMemo(() => ({ projects: orderedProjects, workspaces, agents }), [orderedProjects, workspaces, agents]);
   const [closedGroups, setClosedGroups] = useState(new Set<string>());
   const [openWorkspaces, setOpenWorkspaces] = useState(new Set<string>());
   const [collapsedResults, setCollapsedResults] = useState(new Set<string>());
@@ -201,6 +213,16 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
   function updateSearch(value: string) {
     setSearch(value);
     setCollapsedResults(new Set());
+  }
+
+  async function setProjectSort(order: ProjectSortOrder) {
+    if (sortSettings.status !== "ready" || sortSettings.saving) return;
+    if (!await sortSettings.save({ order }, sortSettings.revision)) {
+      // Another window may have changed the device preference. Refresh the
+      // displayed order and revision before the user retries.
+      await sortSettings.reload();
+      toast.error(t("sortSaveFailed"));
+    }
   }
 
   async function saveLabels(visible: boolean, selected: readonly string[]) {
@@ -324,15 +346,17 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
       <SidebarToolbar theme={theme} compact={layout.compact} query={search} setQuery={updateSearch}
         retryCatalog={() => { setCatalog(null); setAttempt((value) => value + 1); }}
         retryMigration={migrationFailed ? () => void saveLabels(showLabels, selectedLabels) : undefined}
-        open={filterOpen} setOpen={setFilterOpen}
+        panel={toolbarPanel} setPanel={setToolbarPanel}
+        sortDisabled={sortSettings.status !== "ready" || sortSettings.saving}
         showLabels={showLabels} toggleLabels={() => void saveLabels(!showLabels, selectedLabels)}
         savingLabels={preferences.saving || preferences.status !== "ready"}
-        hosts={hosts} projects={projects} filters={filters} setFilters={updateFilters} />
+        hosts={hosts} projects={orderedProjects} filters={filters} setFilters={updateFilters}
+        projectSort={projectSort} setProjectSort={(order) => void setProjectSort(order)} />
       {expandResults
         ? <FilterResults data={tree} query={query} filters={filters} hosts={hosts}>{renderList}</FilterResults>
         : renderList(filtering ? filterTree(tree, filters, "", EMPTY_INDEX) : tree)}
       {selection && <SelectionBar selection={selection} setSelection={setSelection} hosts={hosts}
-        busy={busyWorkspaces} theme={theme} overlay={!!colorTarget || filterOpen} />}
+        busy={busyWorkspaces} theme={theme} overlay={!!colorTarget || !!toolbarPanel} />}
       <ClickPoint.Provider value={colorTarget?.point ?? (typeof menu?.stage === "object" ? menu.stage.point : undefined)}>
       {colorTarget && <HostColorPicker {...colorTarget} settings={colors} theme={theme} close={() => setColorTarget(null)} />}
       {menu && (
@@ -353,7 +377,7 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
         />
       )}
       </ClickPoint.Provider>
-      {failure && !menu && !colorTarget && !filterOpen && !selection && <RenameFailureDialog failure={failure} theme={theme}
+      {failure && !menu && !colorTarget && !toolbarPanel && !selection && <RenameFailureDialog failure={failure} theme={theme}
         key={failure.target.reference.key} anchor={anchors.get(failure.target.reference.key) ?? null}
         renaming={isRenaming(failure.target.reference)}
         dismiss={() => tasks.dismiss(failure)} retry={startAutomatic} />}

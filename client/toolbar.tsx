@@ -12,8 +12,10 @@ import { Catalog, LabelDot } from "./label-display";
 import { LabelManager } from "./label-manager";
 import { SESSION_STATUSES } from "./status";
 import { fontSize } from "./theme";
+import type { ProjectSortOrder } from "./project-sort";
 
 type Theme = PluginSidebarViewProps["theme"];
+export type ToolbarPanel = "sort" | "filter" | null;
 interface LabelControls {
   retryCatalog(): void;
   retryMigration?: () => void;
@@ -23,10 +25,12 @@ interface LabelControls {
 }
 
 export function SidebarToolbar({
-  theme, compact, query, setQuery, hosts, projects, filters, setFilters, open, setOpen, ...labelControls
+  theme, compact, query, setQuery, hosts, projects, filters, setFilters, panel, setPanel,
+  projectSort, setProjectSort, sortDisabled, ...labelControls
 }: LabelControls & {
-  open: boolean;
-  setOpen(value: boolean): void;
+  panel: ToolbarPanel;
+  setPanel(value: ToolbarPanel): void;
+  sortDisabled: boolean;
   theme: Theme;
   compact: boolean;
   query: string;
@@ -35,10 +39,14 @@ export function SidebarToolbar({
   projects: readonly ProjectRef[];
   filters: SidebarFilters;
   setFilters(next: SidebarFilters): void;
+  projectSort: ProjectSortOrder;
+  setProjectSort(next: ProjectSortOrder): void;
 }) {
   const { t } = useTranslation(messages);
   const { colors } = theme;
   const filterButton = useRef<View>(null);
+  const sortButton = useRef<View>(null);
+  const sortOpen = panel === "sort";
   const filtered = Object.values(filters).some((values) => values.length > 0);
   return (
     <>
@@ -70,12 +78,28 @@ export function SidebarToolbar({
           </Pressable>}
         </View>
         <Pressable
+          ref={sortButton}
+          accessibilityRole="button"
+          accessibilityLabel={t("sortProjects")}
+          aria-pressed={sortOpen}
+          testID="workspace-tree-sort"
+          disabled={sortDisabled}
+          onPress={() => setPanel("sort")}
+          style={({ pressed }) => ({
+            width: compact ? 42 : 32, height: compact ? 42 : 32, alignItems: "center", justifyContent: "center",
+            borderRadius: 6, borderWidth: 1, borderColor: sortOpen ? colors.accent : colors.border,
+            backgroundColor: pressed || sortOpen ? colors.surface2 : colors.surface1,
+          })}
+        >
+          <Icon name="ArrowDownAZ" size={16} color={sortOpen ? colors.accent : colors.foregroundMuted} />
+        </Pressable>
+        <Pressable
           ref={filterButton}
           accessibilityRole="button"
           accessibilityLabel={t("filter")}
           aria-pressed={filtered}
           testID="workspace-tree-filter"
-          onPress={() => setOpen(true)}
+          onPress={() => setPanel("filter")}
           style={({ pressed }) => ({
             width: compact ? 42 : 32, height: compact ? 42 : 32, alignItems: "center", justifyContent: "center",
             borderRadius: 6, borderWidth: 1, borderColor: filtered ? colors.accent : colors.border,
@@ -85,10 +109,36 @@ export function SidebarToolbar({
           <Icon name="ListFilter" size={16} color={filtered ? colors.accent : colors.foregroundMuted} />
         </Pressable>
       </View>
-      {open && <FilterDialog anchor={filterButton.current} {...labelControls} theme={theme} hosts={hosts} projects={projects} filters={filters}
-        setFilters={setFilters} onClose={() => setOpen(false)} />}
+      {sortOpen && <SortDialog anchor={sortButton.current} theme={theme} order={projectSort}
+        onSelect={(next) => { setProjectSort(next); setPanel(null); }} onClose={() => setPanel(null)} />}
+      {panel === "filter" && <FilterDialog anchor={filterButton.current} {...labelControls} theme={theme} hosts={hosts} projects={projects} filters={filters}
+        setFilters={setFilters} onClose={() => setPanel(null)} />}
     </>
   );
+}
+
+function SortDialog({ anchor, theme, order, onSelect, onClose }: {
+  anchor: View | null;
+  theme: Theme;
+  order: ProjectSortOrder;
+  onSelect(next: ProjectSortOrder): void;
+  onClose(): void;
+}) {
+  const { t } = useTranslation(messages);
+  return <Popover title={t("sortProjects")} anchor={anchor} theme={theme} onClose={onClose} width={190} preferredHeight={150}>
+    {(["dictionary", "recent"] as const).map((value) => (
+      <Pressable key={value} accessibilityRole="radio" aria-checked={order === value}
+        testID={"workspace-sort-" + value} onPress={() => onSelect(value)}
+        style={({ pressed }) => ({
+          minHeight: 32, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, borderRadius: 5,
+          backgroundColor: pressed ? theme.colors.surface2 : undefined,
+        })}>
+        <Icon name={order === value ? "CircleCheck" : "Circle"} size={15}
+          color={order === value ? theme.colors.accent : theme.colors.foregroundMuted} />
+        <Text style={{ color: theme.colors.foreground, fontSize: fontSize(theme, "sm", 13) }}>{t(value === "dictionary" ? "sortDictionary" : "sortRecent")}</Text>
+      </Pressable>
+    ))}
+  </Popover>;
 }
 
 function FilterDialog({ anchor, hosts, projects, theme, filters, setFilters, onClose, showLabels, toggleLabels, savingLabels, retryCatalog, retryMigration }: LabelControls & {

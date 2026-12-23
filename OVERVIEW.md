@@ -7,6 +7,8 @@ Requires Paseo 0.20.0 or later. Select **Workspaces and sessions** in **Settings
 ## Using the sidebar
 
 - Search by project, branch, workspace, session or label. Combine filters for hosts, projects, providers, status and labels. Selected labels match any of the names across hosts. **Unlabelled** includes workspaces without labels.
+- Use the sort button beside Filter to choose alphabetical or recently active projects. This device remembers your choice. In **Recently active**, a project moves to the top of its host when you send a message and again when a reply completes successfully. Streaming, cancellations, errors and renames leave the order unchanged.
+- The plugin host keeps session IDs and successful completion times in memory. For other hosts, the sidebar observes live events from running sessions. Sorting stores no message content and falls back to the workspace’s last prompt time when completion times are unavailable.
 - Click **⋮**, right-click or long-press a row to open its menu. Copy paths and branch names, assign labels, pin items or rename them. Clear the workspace title to show only the branch or folder. Right-click or long-press a host heading to change its color.
 - Choose **Select** on a workspace or Shift-click to start selecting across projects and hosts. Shift-click again to select a visible range. Archive confirmation includes hidden selections. Active workspaces are skipped and remaining items can be retried.
 - **Remove project** archives the project's workspaces and sessions, stops running agents and closes terminals. Check the host, path and affected counts before confirming. A changed workspace or session list requires a new confirmation. Files remain on disk.
@@ -15,7 +17,7 @@ Requires Paseo 0.20.0 or later. Select **Workspaces and sessions** in **Settings
 
 Opening the sidebar automatically starts a subscription to the label catalog on the host running this plugin. This keeps names, colors and label filters in sync, even when the filter panel is closed. Your device remembers label filters, label visibility and host colors.
 
-The plugin SDK supports assigning labels. For catalog operations, the plugin server uses Paseo's official Node client. It reads the daemon address and local credential from `paseo.pid` and `local-credential` in the Paseo home directory. This credential grants daemon access. The plugin uses it only for local label operations over TCP loopback. It checks the daemon identity before authentication and after connecting. The credential stays on that host and is never sent to the sidebar, AI providers or other hosts.
+The plugin SDK supports assigning labels. For catalog operations, the plugin server reads `paseo.pid` in the Paseo home directory and connects through Paseo's official Node client. It uses a local named pipe or Unix socket when the daemon provides one. Only older daemons without this endpoint require reading `local-credential` for TCP loopback authentication. The connection grants daemon access and is used only for the label catalog. The plugin verifies the daemon identity and never sends credentials to the sidebar, AI providers or other hosts.
 
 **Filter → Manage labels** lets you rename, recolor or delete a label across workspaces on the displayed host. Check the affected workspace count before confirming deletion. These operations use short-lived connections. The subscription ends when the view unmounts or the plugin unloads. If the catalog is unavailable, you can still assign and filter labels, with colors derived from their names.
 

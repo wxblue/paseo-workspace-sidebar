@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { groupRefs, hostKey, visibleRows, withHostHeaders, workspaceLabel, type HostHeader } from "../client/tree";
+import { groupRefs, hostKey, sortProjects, visibleRows, withHostHeaders, workspaceLabel, type HostHeader } from "../client/tree";
 import { EMPTY_FILTERS, filterTree, type FilterIndex } from "../client/filter";
 import { labelChoices, labelHue } from "../client/labels";
 import { aggregateGroupStatuses, isAgentActive, sessionStatus, type SessionStatus } from "../client/status";
 import { archiveSelected, selectWorkspace } from "../client/selection";
+import { activityKey, projectActivity } from "../client/project-sort";
+import { recordEnd } from "../shared/activity";
+import { registerActivity } from "../server/activity";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PluginPaseoApi, WorkspaceRef } from "@getpaseo/plugin/client";
 
 function ref<Kind extends "project" | "workspace" | "agent">(kind: Kind, id: string, hostId = "one") {
@@ -144,6 +148,77 @@ test("host sections follow app order and keep identically identified projects se
   const headers = withHostHeaders(rows, hosts, new Set()).filter((row): row is HostHeader => "hostId" in row);
   const filtered = withHostHeaders([rows[1]], [...hosts].reverse(), new Set([hostKey("remote")]));
   assert.deepEqual(filtered, [{ ...headers[0], expanded: false }]);
+});
+
+test("projects can sort by recent activity while keeping dictionary order as default", () => {
+  const first = ref("project", "first");
+  const second = ref("project", "second");
+  const third = ref("project", "third");
+  const projects = [first, second, third];
+  const recent = new Map([[first.key, "2026-12-18T10:00:00Z"], [second.key, "2026-12-19T10:00:00Z"]]);
+  assert.deepEqual(sortProjects(projects, "dictionary", recent), projects);
+  assert.deepEqual(sortProjects(projects, "recent", recent), [second, first, third]);
+});
+
+test("prompt times and confirmed completions sort independently of rendered agent status", () => {
+  const a = ref("project", "a"), b = ref("project", "b", "other");
+  const wa = ref("workspace", "w"), wb = ref("workspace", "w", "other");
+  const aa = ref("agent", "agent"), ab = ref("agent", "agent", "other");
+  const agents = new Map([[wa.key, [aa]], [wb.key, [ab]]]);
+  const turns = new Map<string, string>();
+  function snapshot(promptA: string, promptB: string) {
+    const recent = projectActivity([
+      { key: JSON.stringify([a.key, promptA]), items: [wa] },
+      { key: JSON.stringify([b.key, promptB]), items: [wb] },
+    ], agents, turns);
+    return sortProjects([a, b], "recent", recent);
+  }
+  assert.deepEqual(snapshot("01", "03"), [b, a]);
+  assert.deepEqual(snapshot("05", "03"), [a, b]);
+  assert.deepEqual(snapshot("05", "06"), [b, a]);
+  recordEnd(turns, activityKey(aa.hostId, aa.id), "09");
+  recordEnd(turns, activityKey(aa.hostId, aa.id), "04");
+  assert.deepEqual(snapshot("05", "06"), [a, b]);
+  recordEnd(turns, activityKey(ab.hostId, ab.id), "11");
+  assert.deepEqual(snapshot("05", "06"), [b, a]);
+  agents.delete(wb.key);
+  assert.deepEqual(snapshot("05", "06"), [a, b]);
+});
+
+test("only successful foreground turns are replayed to a reconnecting sidebar", async () => {
+  let finish!: (event: { agent: { id: string; background: boolean }; outcome: { kind: string } }) => Promise<void>;
+  const events: { hostId: string; entries: [string, string][] }[] = [];
+  let watch!: (input: object, context: object) => void;
+  const dispose = registerActivity({
+    addHook(name: string, callback: typeof finish) {
+      assert.equal(name, "agent.turn.after");
+      finish = callback;
+      return () => {};
+    },
+    handle(_: unknown, callback: typeof watch) { watch = callback; },
+  } as unknown as PluginServerContext);
+  const send = (id: string, kind: string, background = false) =>
+    finish({ agent: { id, background }, outcome: { kind } });
+  await send("ok", "completed");
+  await send("canceled", "canceled");
+  await send("failed", "failed");
+  await send("hidden", "completed", true);
+  const connect = (signal: AbortSignal) => watch({}, {
+    signal,
+    paseo: { hosts: { list: async () => ({ self: { serverId: "local" } }) } },
+    push: async (event: typeof events[number]) => events.push(event),
+  });
+  const controller = new AbortController();
+  connect(controller.signal);
+  await send("ignored", "canceled");
+  await send("live", "completed");
+  controller.abort();
+  await send("closed", "completed");
+  connect(new AbortController().signal);
+  dispose();
+  await Promise.resolve();
+  assert.deepEqual(events.map(({ hostId, entries }) => [hostId, entries.map(([id]) => id)]),
+    [["local", ["ok"]], ["local", ["live"]]]);
 });
 
 test("text and selected project, host, provider, and status filter the same session path", () => {

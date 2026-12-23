@@ -123,6 +123,7 @@ export function SidebarDetails({ controller, ...props }: DisplayProps & { contro
   const body = { color: colors.foregroundMuted, fontSize: bodySize, lineHeight: Math.round(bodySize * 1.55) };
   const actions = [
     ["ListFilter", "guideSearch", "guideSearchBody"],
+    ["ArrowDownAZ", "sortProjects", "guideSortBody"],
     ["Tag", "manageLabels", "guideLabelsBody"],
     ["GitBranch", "guideTitle", "guideTitleBody"],
     ["Sparkles", "guideAI", "guideAIBody"],

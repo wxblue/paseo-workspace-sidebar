@@ -73,7 +73,16 @@ export default function contribute(server: PluginServerContext) {
                 emit({ type: "timeline.item", sessionId, item: { type: "assistant_message", id: randomUUID(), text: fail ? "{}" : reply(text) } });
                 emit({ type: "session.turn", sessionId, turnId, state: "completed" });
               };
-              if ((text === "Hold archive test" || isRename) && process.env.PASEO_HOME) {
+              if (text === "Hold until canceled") break;
+              const sortTurn = /^Hold sort (docs|shop)$/.exec(text);
+              if (sortTurn && process.env.PASEO_HOME) {
+                const marker = join(process.env.PASEO_HOME, "sort-" + sortTurn[1]);
+                void waitForRelease(marker + "-partial").then(async () => {
+                  emit({ type: "timeline.item", sessionId, item: { type: "assistant_message", id: randomUUID(), text: "Still working" } });
+                  await waitForRelease(marker + "-finish");
+                  complete();
+                });
+              } else if ((text === "Hold archive test" || isRename) && process.env.PASEO_HOME) {
                 // Accept the prompt now so the daemon can report the running turn.
                 const release = join(process.env.PASEO_HOME, isRename ? "finish-rename-test" : "finish-archive-test");
                 void waitForRelease(release).then(complete);

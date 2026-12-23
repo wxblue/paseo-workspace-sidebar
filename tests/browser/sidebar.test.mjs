@@ -30,11 +30,12 @@ function browserState(hosts) {
 }
 
 async function openSidebar(browser, hosts, mobile = false) {
-  const page = await browser.newPage({
+  const context = await browser.newContext({
     viewport: { width: mobile ? 390 : 1280, height: 900 },
     deviceScaleFactor: 2, locale, isMobile: mobile, hasTouch: mobile,
     colorScheme: mobile ? "light" : "dark", storageState: browserState(hosts),
   });
+  const page = await context.newPage();
   page.setDefaultTimeout(15000);
   const allow = page.getByRole("button", { name: /^(允许|Allow)$/ });
   await page.addLocatorHandler(allow, () => allow.click());
@@ -45,6 +46,89 @@ async function openSidebar(browser, hosts, mobile = false) {
   await page.getByTestId("workspace-tree-search").blur();
   for (const host of hosts) await row(page, "host", host.serverId).waitFor();
   return page;
+}
+
+async function checkProjectSorting(page, local, docs, shop, docsAgent, shopAgent) {
+  const dictionary = ["design-system", "storefront", "gateway"];
+  const recent = ["storefront", "design-system", "gateway"];
+  async function expectOrder(tab, expected) {
+    const rows = tab.locator('[data-testid^="workspace-tree-project-"][data-testid$="-open"]');
+    for (const [index, name] of expected.entries()) {
+      await rows.nth(index).filter({ hasText: name }).waitFor();
+    }
+    assert.deepEqual((await rows.allTextContents()).map((text) =>
+      expected.find((name) => text.includes(name))), expected);
+  }
+  async function choose(tab, current, next) {
+    await tab.getByTestId("workspace-tree-sort").click();
+    assert.equal(await tab.getByTestId("workspace-sort-" + current).getAttribute("aria-checked"), "true");
+    await tab.getByTestId("workspace-sort-" + next).click();
+    await tab.getByTestId("workspace-sort-" + next).waitFor({ state: "hidden" });
+  }
+  await expectOrder(page, dictionary);
+  await choose(page, "dictionary", "recent");
+  await expectOrder(page, recent);
+  await local.json("agent", "update", docsAgent, "--name", chinese ? "检查深色主题" : "Review dark mode");
+  await page.reload();
+  await expectOrder(page, recent);
+  const signal = (stage) => writeFile(join(local.root, "home", "sort-" + stage), "");
+  const running = (id) => row(page, "workspace", id)
+    .or(row(page, "agent", id === docs ? docsAgent : shopAgent)).getByTestId("workspace-tree-status-running");
+  await local.json("agent", "send", docsAgent, "Hold until canceled", "--no-wait");
+  await running(docs).waitFor();
+  await expectOrder(page, dictionary);
+  await local.json("agent", "send", shopAgent, "A newer message");
+  await expectOrder(page, recent);
+  await local.json("agent", "stop", docsAgent);
+  await running(docs).waitFor({ state: "hidden" });
+  await expectOrder(page, recent);
+  await page.reload();
+  await expectOrder(page, recent);
+  await local.json("agent", "send", docsAgent, "Hold sort docs", "--no-wait");
+  await running(docs).waitFor();
+  await expectOrder(page, dictionary);
+  await local.json("agent", "send", shopAgent, "Hold sort shop", "--no-wait");
+  await running(shop).waitFor();
+  await expectOrder(page, recent);
+  await signal("docs-partial");
+  await expand(page, docs);
+  await row(page, "agent", docsAgent, "-open").click();
+  await page.getByText("Still working", { exact: true }).first().waitFor();
+  await expectOrder(page, recent);
+  // Reload mid-turn to prove the latest output doesn't outrank the latest prompt.
+  await page.reload();
+  await running(docs).waitFor();
+  await running(shop).waitFor();
+  await expectOrder(page, recent);
+  await signal("docs-finish");
+  await running(docs).waitFor({ state: "hidden" });
+  await expectOrder(page, dictionary);
+  // This order now depends on the completion, not the two prompt times.
+  await page.reload();
+  await running(shop).waitFor();
+  await expectOrder(page, dictionary);
+  await signal("shop-partial");
+  await signal("shop-finish");
+  await running(shop).waitFor({ state: "hidden" });
+  await expectOrder(page, recent);
+  await choose(page, "recent", "dictionary");
+  await expectOrder(page, dictionary);
+
+  // A second tab shares device storage but has its own settings revision.
+  const writer = await page.context().newPage();
+  try {
+    await writer.goto(local.origin);
+    await expectOrder(writer, dictionary);
+    await choose(writer, "dictionary", "recent");
+    await expectOrder(writer, recent);
+  } finally {
+    await writer.close();
+  }
+  await page.getByTestId("workspace-tree-sort").click();
+  await page.getByTestId("workspace-sort-recent").click();
+  await expectOrder(page, recent);
+  await choose(page, "recent", "dictionary");
+  await expectOrder(page, dictionary);
 }
 
 async function expand(page, id) {
@@ -129,11 +213,13 @@ test("Workspace Sidebar on two disposable Paseo hosts", async (t) => {
   const otherTitle = chinese ? "补充结账测试" : "Add checkout tests";
   const other = await local.session(shop, otherTitle, "Test checkout");
   const docs = await local.workspace("design-system", "main", chinese ? "组件库" : "Components");
-  await local.session(docs, chinese ? "检查深色主题" : "Review dark mode", "Review the palette");
+  const docsAgent = await local.session(docs, chinese ? "核对配色" : "Check the palette", "Review the palette");
   const service = await remote.workspace("gateway", "release/v2", chinese ? "发布准备" : "Release");
   const last = await remote.session(service, chinese ? "验证接口兼容性" : "Verify API compatibility", "Verify the API");
+  const shopAgent = await local.session(shop, chinese ? "验证优惠码" : "Verify discount codes", "Verify discount codes");
 
   const page = await openSidebar(browser, hosts);
+  await checkProjectSorting(page, local, docs, shop, docsAgent, shopAgent);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   const localHeader = row(page, "host", local.serverId);
   const remoteHeader = row(page, "host", remote.serverId);
@@ -439,32 +525,43 @@ test("Workspace Sidebar on two disposable Paseo hosts", async (t) => {
   await desktopProgress.waitFor();
   await page.mouse.move(800, 80);
   await page.getByTestId("workspace-sidebar-tree").screenshot({ path: join(output, "renaming.png") });
+  await row(page, "agent", other).hover();
+  await row(page, "agent", other, "-quick-ai-rename").click();
+  const otherProgress = row(page, "agent", other, "-renaming");
+  await otherProgress.waitFor();
+  await page.getByTestId("workspace-tree-sort").click();
+  const sortOption = page.getByTestId("workspace-sort-recent");
+  await sortOption.waitFor();
   await local.releaseRename();
   const expected = chinese ? "支付重试" : "Payment retries";
-  await waitForTitle(page, row(page, "workspace", shop).getByText(expected, { exact: false }));
-  await waitForTitle(page, row(page, "agent", task).getByText(expected, { exact: true }));
+  // The sort dialog must stay open while both successful titles arrive.
+  await row(page, "workspace", shop).getByText(expected, { exact: false }).waitFor({ timeout: 35000 });
+  await row(page, "agent", task).getByText(expected, { exact: true }).waitFor({ timeout: 35000 });
   await desktopProgress.waitFor({ state: "hidden" });
+  await otherProgress.waitFor({ state: "hidden" });
+  assert.ok(await sortOption.isVisible());
+  assert.equal(await page.getByRole("dialog").count(), 1);
+  await page.keyboard.press("Escape");
+  await sortOption.waitFor({ state: "hidden" });
+  const failed = page.getByRole("dialog").getByRole("alert");
+  await failed.waitFor();
+  assert.match(await failed.innerText(), /生成失败|could not generate/i);
+  await page.getByRole("dialog").getByText(otherTitle, { exact: true }).waitFor();
+  assert.equal((await local.json("agent", "inspect", other)).Name, otherTitle);
+  await page.getByRole("dialog").screenshot({ path: join(output, "rename-failed.png") });
+  await page.getByTestId("workspace-rename-retry").click();
+  await waitForTitle(page, row(page, "agent", other).getByText("Checkout tests", { exact: true }));
   await row(page, "agent", task).hover();
   assert.ok(await row(page, "agent", task, "-quick-ai-rename").isEnabled());
   await row(page, "agent", last).hover();
   await row(page, "agent", last, "-quick-ai-rename").click();
-  const failed = page.getByRole("dialog").getByRole("alert");
   await failed.waitFor();
   assert.match(await failed.innerText(), /主机|host/i);
   await page.getByTestId("workspace-rename-retry").click();
   await page.getByTestId("workspace-rename-close").click();
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   assert.equal((await local.json("agent", "inspect", task)).Name, expected);
-  assert.equal((await local.json("agent", "inspect", other)).Name, otherTitle);
   assert.equal((await local.json("workspace", "ls")).find((ws) => ws.workspaceId === shop).name, expected);
-  await row(page, "agent", other).hover();
-  await row(page, "agent", other, "-quick-ai-rename").click();
-  await failed.waitFor();
-  assert.match(await failed.innerText(), /生成失败|could not generate/i);
-  await page.getByRole("dialog").getByText(otherTitle, { exact: true }).waitFor();
-  await page.getByRole("dialog").screenshot({ path: join(output, "rename-failed.png") });
-  await page.getByTestId("workspace-rename-retry").click();
-  await waitForTitle(page, row(page, "agent", other).getByText("Checkout tests", { exact: true }));
   await page.mouse.move(800, 80);
 
   const selection = page.getByTestId("workspace-selection");

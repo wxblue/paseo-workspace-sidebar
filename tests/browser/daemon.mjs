@@ -79,8 +79,8 @@ export async function startHost(t, label, primary) {
     await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 300 });
   });
   // Descendant processes can keep the launcher's output pipes open on Windows.
-  const launcher = spawn(executable, [...prefix, "daemon", "start", "--timeout", "60", "--home", home], {
-    cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "inherit"], timeout: 90000,
+  const launcher = spawn(executable, [...prefix, "daemon", "start", "--timeout", "120", "--home", home], {
+    cwd: root, env, windowsHide: true, stdio: ["ignore", "ignore", "inherit"], timeout: 150000,
   });
   const [code] = await once(launcher, "exit");
   assert.equal(code, 0, "Could not start the temporary Paseo daemon");

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyLabel, connectLabelClient, createLabelService, localEndpoint } from "../server/labels";
@@ -31,10 +33,55 @@ async function connectionFixture(t: TestContext) {
       },
       getLastServerInfoMessage: () => ({ serverId, features: { workspaceLabels: true } }),
       close: async () => { counts.closed++; },
-    } as Awaited<ReturnType<typeof connectLabelClient>>;
+    } as ReturnType<Parameters<typeof connectLabelClient>[2]>;
   });
-  return { connect, credential, counts, lock };
+  return { connect, credential, counts, lock, home };
 }
+
+test("a published IPC endpoint never falls back to TCP or takes a credential", async (t) => {
+  const { home, lock } = await connectionFixture(t);
+  const tcp = () => assert.fail("unexpected TCP fallback");
+  let ownerEndpoint = "\\\\.\\pipe\\paseo-owner-" + "a".repeat(32);
+  if (process.platform !== "win32") {
+    const before = process.env.XDG_RUNTIME_DIR;
+    process.env.XDG_RUNTIME_DIR = home;
+    t.after(() => {
+      if (before === undefined) delete process.env.XDG_RUNTIME_DIR;
+      else process.env.XDG_RUNTIME_DIR = before;
+    });
+    const directory = join(home, "paseo");
+    await mkdir(directory, { mode: 0o700 });
+    ownerEndpoint = join(directory, "owner-" + createHash("sha256").update(home).digest("hex").slice(0, 16) + ".sock");
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(ownerEndpoint, resolve));
+    t.after(() => { server.close(); });
+    await chmod(ownerEndpoint, 0o600);
+  }
+  for (const invalid of ["", "127.0.0.1:6767", "ssh://remote", "/tmp/other.sock", ownerEndpoint + ".other"]) {
+    await lock({ ownerEndpoint: invalid });
+    await assert.rejects(connectLabelClient(home, "local", tcp, () => assert.fail("invalid IPC address")));
+  }
+  await lock({ ownerEndpoint });
+  let closes = 0;
+  type IpcFactory = NonNullable<Parameters<typeof connectLabelClient>[3]>;
+  const factory: IpcFactory = (address, options) => {
+    assert.equal(address, ownerEndpoint);
+    assert.equal("legacyLocalCredential" in options || "localCredential" in options, false);
+    return {
+      connect: async () => {},
+      getLastServerInfoMessage: () => ({ serverId: "local", features: { workspaceLabels: true } }),
+      close: async () => { closes++; },
+    } as unknown as ReturnType<IpcFactory>;
+  };
+  await (await connectLabelClient(home, "local", tcp, factory)).close();
+  await assert.rejects(connectLabelClient(home, "other", tcp, factory));
+  await assert.rejects(connectLabelClient(home, "local", tcp, (address, options) => {
+    const client = factory(address, options);
+    client.connect = async () => lock({ ownerEndpoint: ownerEndpoint + ".changed" });
+    return client;
+  }));
+  assert.equal(closes, 2);
+});
 
 test("local label authentication rejects malformed credentials without sending or disclosing them", async (t) => {
   const { connect, credential, counts } = await connectionFixture(t);
