@@ -36,13 +36,17 @@ import { Catalog, labelPreferences, WorkspaceLabels } from "./label-display";
 import { migrateFilters, type HostLabelChange } from "./labels";
 import { watchLabels, type LabelCatalog } from "../shared/labels";
 import { ClickPoint, CompactLayout, type Point } from "./popover";
-import { groupRefs, hostKey, visibleRows, withHostHeaders, workspaceLabel, type HostHeader, type TreeData, type TreeRow } from "./tree";
+import { hostKey, visibleRows, withHostHeaders, workspaceLabel, type HostHeader, type TreeData, type TreeRow } from "./tree";
+import { arrangeRows } from "./row-order";
+import { useRowOrder, type RowDrag } from "./use-row-order";
+import { registerRow } from "./web";
 import { sortProjects } from "./tree";
 import { projectActivity, projectSortPreferences, type ProjectSortOrder } from "./project-sort";
 import { useCompletedTurns } from "./activity";
 
 type RowProps = Pick<PluginSidebarViewProps, "theme" | "layout"> & {
   row: TreeRow;
+  drag: RowDrag;
   anchors: Map<string, View>;
   active: boolean;
   selecting: boolean;
@@ -130,8 +134,13 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
     where: isAgentActive,
     groupBy: (agent) => agent.workspace.key,
   });
-  const workspaces = useMemo(() => groupRefs(workspaceGroups), [workspaceGroups]);
-  const agents = useMemo(() => groupRefs(agentGroups), [agentGroups]);
+  const order = useRowOrder();
+  const pinnedWorkspaces = useWorkspaces({ where: (workspace) => !!workspace.pinnedAt });
+  const pinnedAgents = useAgents({ where: (agent) => !!sessionPin(agent.metadata) });
+  const { ordered: workspaces, siblings: workspaceSiblings } = useMemo(
+    () => arrangeRows(workspaceGroups, pinnedWorkspaces, order.saved), [workspaceGroups, pinnedWorkspaces, order.saved]);
+  const { ordered: agents, siblings: agentSiblings } = useMemo(
+    () => arrangeRows(agentGroups, pinnedAgents, order.saved), [agentGroups, pinnedAgents, order.saved]);
   const sortSettings = useSettings(projectSortPreferences);
   const projectSort: ProjectSortOrder = sortSettings.status === "ready" ? sortSettings.values.order : "dictionary";
   const turns = useCompletedTurns(projectSort === "recent");
@@ -191,6 +200,10 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
   const pinning = useRef(new Set<string>());
   const expandResults = query.length > 0 || filters.providers.length > 0 || filters.statuses.length > 0 || filters.labels.length > 0;
   const filtering = expandResults || filters.hosts.length > 0 || filters.projects.length > 0;
+  function siblings(ref: TreeRow["ref"]) {
+    if (selection || filtering || search.trim() || ref.kind === "project") return;
+    return (ref.kind === "agent" ? agentSiblings : workspaceSiblings).get(ref.key);
+  }
   const activeWorkspaceKey = active.workspace?.key;
   const activeAgentKey = active.agent?.key;
   const activeHostId = active.agent?.hostId ?? active.workspace?.hostId;
@@ -298,6 +311,7 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
           const reference = row.ref;
           const props: RowProps = {
             row, theme, layout, anchors,
+            drag: order.drag(reference.key, siblings(reference)),
             active: !selection && reference.key === (activeAgentKey ?? activeWorkspaceKey),
             selecting: !!selection,
             checked: selection?.refs.has(reference.key) ?? false,
@@ -363,6 +377,7 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
         <RowMenu
           key={menu.target.reference.key + (menu.stage === "choose" ? ":choose" : "")}
           target={menu.target}
+          moves={order.actions(menu.target.reference.key, siblings(menu.target.reference))}
           anchor={anchors.get(menu.target.reference.key) ?? null}
           renaming={isRenaming(menu.target.reference)}
           startAutomatic={startAutomatic}
@@ -506,7 +521,7 @@ function AgentRow({ reference, ...props }: RowProps & { reference: AgentRef }) {
 }
 
 function SidebarRow({
-  target, row, active, selecting, checked, renaming, startAutomatic, theme, layout, open, toggle, showMenu, togglePin, newWorkspace, icon, status, labels, anchors,
+  target, row, drag, active, selecting, checked, renaming, startAutomatic, theme, layout, open, toggle, showMenu, togglePin, newWorkspace, icon, status, labels, anchors,
 }: RowProps & { target: MenuTarget; icon: ReactNode; status?: SessionStatus; labels?: readonly string[] }) {
   const { t } = useTranslation(messages);
   const { label, reference } = target;
@@ -536,12 +551,15 @@ function SidebarRow({
     if (anchor) showMenu(target, { anchor });
   }
   const [hovered, setHovered] = useState(false);
+  const grip = useRef<View>(null);
+  const gripWidth = drag.start && Platform.OS === "web" && !layout.compact ? 16 : 0;
   const hoverEnabled = layout.platform === "web" && !layout.compact;
   const shortcuts = hoverEnabled && hovered && !selecting;
   const disclosure = <Icon name={row.expanded ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} />;
 
   return (
     <View
+      ref={(node) => registerRow(node, reference.key)}
       testID={testID}
       {...webEvents}
       onPointerEnter={hoverEnabled ? (event) => {
@@ -551,23 +569,43 @@ function SidebarRow({
       style={{
         flexDirection: "row",
         alignItems: "center",
-        paddingLeft: indent,
+        paddingLeft: reference.kind === "agent" ? indent - gripWidth : indent,
+        opacity: drag.dragging ? 0.55 : 1,
         minHeight: rowHeight,
         borderRadius: 6,
         backgroundColor: rowBackground,
       }}
     >
+      {drag.marker && <View pointerEvents="none" style={{
+        position: "absolute", [drag.marker]: 0, left: indent, right: 0, height: 2,
+        backgroundColor: colors.accent, borderRadius: 1, zIndex: 1,
+      }} />}
+      {!!gripWidth && <View ref={grip} testID={testID + "-grip"}
+        accessibilityLabel={t("dragRow", { name: label })}
+        onPointerDown={(event) => {
+          if (!grip.current || event.nativeEvent.button !== 0 || event.nativeEvent.pointerType === "touch") return;
+          event.preventDefault();
+          event.stopPropagation();
+          drag.start?.(grip.current, event.nativeEvent.pointerId);
+        }}
+        style={{
+          width: gripWidth, height: rowHeight, alignItems: "center", justifyContent: "center",
+          opacity: hovered || drag.dragging ? 1 : 0.48,
+          cursor: "pointer",
+        }}>
+        <Icon name="GripVertical" size={14} color={colors.foregroundMuted} />
+      </View>}
       {reference.kind === "workspace" && (
         row.expandable
           ? <Pressable accessibilityRole="button" accessibilityLabel={t("disclosure", { name: label })}
               aria-expanded={row.expanded} testID={testID + "-toggle"}
               onPress={toggle} style={{
-                width: disclosureWidth, height: rowHeight, paddingRight: ROW_ICON_GAP - ROW_CONTENT_PADDING,
+                width: disclosureWidth - gripWidth, height: rowHeight, paddingRight: ROW_ICON_GAP - ROW_CONTENT_PADDING,
                 alignItems: "flex-end", justifyContent: "center",
               }}>
               {disclosure}
             </Pressable>
-          : <View style={{ width: disclosureWidth }} />
+          : <View style={{ width: disclosureWidth - gripWidth }} />
       )}
       <Pressable
         accessibilityRole={checkbox ? "checkbox" : "button"}

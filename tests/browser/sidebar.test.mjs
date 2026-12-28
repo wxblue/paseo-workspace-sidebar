@@ -44,7 +44,7 @@ async function openSidebar(browser, hosts, mobile = false) {
   await page.getByTestId("workspace-sidebar-tree").waitFor();
   await page.getByTestId("workspace-tree-search").click();
   await page.getByTestId("workspace-tree-search").blur();
-  for (const host of hosts) await row(page, "host", host.serverId).waitFor();
+  if (hosts.length > 1) for (const host of hosts) await row(page, "host", host.serverId).waitFor();
   return page;
 }
 
@@ -638,4 +638,82 @@ test("Workspace Sidebar on two disposable Paseo hosts", async (t) => {
   await workspaceButton(left).waitFor({ state: "hidden" });
   await workspaceButton(right).waitFor();
   assert.equal(await readFile(marker, "utf8"), "keep");
+});
+
+test("manual order on desktop and compact sidebar", async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.SIDEBAR_BROWSER, headless: true });
+  t.after(() => browser.close());
+  const host = await startHost(t, "Demo");
+  const first = await host.workspace("sample", "main", "First");
+  const { workspaceId: second } = await host.json("workspace", "create", "--isolation", "local",
+    "--path", join(host.root, "sample"), "--title", "Second");
+  assert.notEqual(first, second);
+  const a = await host.session(first, "Alpha", "First test");
+  const b = await host.session(first, "Bravo", "Second test");
+  const c = await host.session(first, "Charlie", "Third test");
+  const page = await openSidebar(browser, [host]);
+  const sessions = '[data-testid^="workspace-tree-agent-"][data-testid$="-open"]';
+  async function expectOrder(tab, ids, kind = "agent") {
+    const list = tab.locator(kind === "agent" ? sessions : sessions.replace("agent", "workspace"));
+    for (const [index, id] of ids.entries()) {
+      await list.nth(index).and(row(tab, kind, id, "-open")).waitFor({ timeout: 5000 });
+    }
+    assert.equal(await list.count(), ids.length);
+  }
+  async function drag(kind, source, target, cancel = false) {
+    const grip = row(page, kind, source, "-grip");
+    await grip.waitFor();
+    const start = await grip.boundingBox();
+    const end = await row(page, kind, target).boundingBox();
+    await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(end.x + 60, end.y + end.height / 2, { steps: 8 });
+    if (cancel) await page.keyboard.press("Escape");
+    await page.mouse.up();
+  }
+  await expand(page, first);
+  await expectOrder(page, [a, b, c]);
+  await expectOrder(page, [second, first], "workspace");
+  await drag("agent", a, c, true);
+  await expectOrder(page, [a, b, c]);
+  await drag("agent", a, c);
+  await expectOrder(page, [b, c, a]);
+  await drag("workspace", first, second);
+  await expectOrder(page, [first, second], "workspace");
+  await page.reload();
+  await page.getByTestId("workspace-sidebar-tree").waitFor();
+  await expand(page, first);
+  await expectOrder(page, [first, second], "workspace");
+  await expectOrder(page, [b, c, a]);
+  await page.getByTestId("workspace-tree-search").fill("Alpha");
+  await row(page, "agent", b).waitFor({ state: "hidden" });
+  assert.equal(await row(page, "agent", a, "-grip").count(), 0);
+  await page.getByTestId("workspace-tree-search").fill("");
+  await expand(page, first);
+  await row(page, "agent", a, "-menu").click();
+  await page.getByTestId("workspace-tree-resetOrder").click();
+  await expectOrder(page, [a, b, c]);
+  await expectOrder(page, [first, second], "workspace");
+  // A stale tab must reload the winner's revision, not overwrite it.
+  const writer = await page.context().newPage();
+  try {
+    await writer.goto(host.origin);
+    await expand(writer, first);
+    await expectOrder(writer, [a, b, c]);
+    await row(writer, "agent", a, "-menu").click();
+    await writer.getByTestId("workspace-tree-moveDown").click();
+    await expectOrder(writer, [b, a, c]);
+  } finally {
+    await writer.close();
+  }
+  await drag("agent", c, b);
+  await expectOrder(page, [b, a, c]);
+  await drag("agent", c, b);
+  await expectOrder(page, [c, b, a]);
+  const mobile = await openSidebar(browser, [host], true);
+  await expand(mobile, first);
+  await expectOrder(mobile, [a, b, c]);
+  await row(mobile, "agent", b, "-menu").tap();
+  await mobile.getByTestId("workspace-tree-moveUp").tap();
+  await expectOrder(mobile, [b, a, c]);
 });

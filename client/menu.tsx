@@ -13,6 +13,7 @@ import type { FailedRename } from "./rename-tasks";
 import { ContextMenu, type MenuItem } from "./context-menu";
 import { LabelMenu } from "./label-menu";
 import { removeProject, sameMembers } from "../shared/projects";
+import type { MoveActions } from "./use-row-order";
 
 type Theme = PluginSidebarViewProps["theme"];
 export type MenuStage = { anchor: View; point?: Point } | "manual" | "archive" | "choose" | "remove";
@@ -57,8 +58,9 @@ function useArchiveAvailability(reference: RowRef) {
 }
 
 export function RowMenu({
-  target, initialStage, compact, theme, workspaceAgents, onClose, togglePin, openProject, onSelect, renaming, startAutomatic, anchor,
+  target, moves, initialStage, compact, theme, workspaceAgents, onClose, togglePin, openProject, onSelect, renaming, startAutomatic, anchor,
 }: {
+  moves?: MoveActions;
   anchor: View | null;
   target: MenuTarget;
   initialStage: MenuStage;
@@ -178,6 +180,18 @@ export function RowMenu({
           { name: t("select"), icon: "SquareCheckBig", testID: "workspace-tree-select",
             onPress: () => { onClose(); onSelect(reference); } },
         );
+      }
+      if (moves?.up || moves?.down || moves?.reset) {
+        let divider = true;
+        for (const [action, title, icon] of [
+          [moves.up, "moveUp", "ArrowUp"], [moves.down, "moveDown", "ArrowDown"],
+          [moves.reset, "resetOrder", "RotateCcw"],
+        ] as const) {
+          if (!action) continue;
+          items.push({ name: t(title), icon, divider, testID: "workspace-tree-" + title,
+            onPress: () => { onClose(); action(); } });
+          divider = false;
+        }
       }
       if (canArchive) items.push({ name: t("archive"), icon: "Archive", divider: true, onPress: () => setStage("archive") });
     }

@@ -6,6 +6,7 @@ Requires Paseo 0.20.0 or later. Select **Workspaces and sessions** in **Settings
 
 ## Using the sidebar
 
+- On desktop, drag the grip beside a session or workspace. You can also use **Move up**, **Move down** or **Reset group order** from the row menu. Clear filters first. Pinned and unpinned siblings are ordered separately. The order is stored on this device using row IDs and leaves the tab strip unchanged.
 - Search by project, branch, workspace, session or label. Combine filters for hosts, projects, providers, status and labels. Selected labels match any of the names across hosts. **Unlabelled** includes workspaces without labels.
 - Use the sort button beside Filter to choose alphabetical or recently active projects. This device remembers your choice. In **Recently active**, a project moves to the top of its host when you send a message and again when a reply completes successfully. Streaming, cancellations, errors and renames leave the order unchanged.
 - The plugin host keeps session IDs and successful completion times in memory. For other hosts, the sidebar observes live events from running sessions. Sorting stores no message content and falls back to the workspace’s last prompt time when completion times are unavailable.

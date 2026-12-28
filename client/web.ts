@@ -143,3 +143,106 @@ export function watchSelection(view: View, exit: () => void) {
   doc.addEventListener("keydown", keyboard, true);
   return () => doc.removeEventListener("keydown", keyboard, true);
 }
+
+type DragEvent = {
+  pointerId: number;
+  clientX: number;
+  clientY: number;
+  preventDefault(): void;
+};
+type RowElement = {
+  parentElement: RowElement | null;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  getBoundingClientRect(): { top: number; bottom: number; left: number; right: number };
+  ownerDocument: {
+    elementFromPoint(x: number, y: number): RowElement | null;
+    defaultView: {
+      addEventListener(type: "blur", callback: () => void): void;
+      removeEventListener(type: "blur", callback: () => void): void;
+    };
+    addEventListener(type: string, handler: (event: DragEvent & KeyEvent) => void, capture: boolean): void;
+    removeEventListener(type: string, handler: (event: DragEvent & KeyEvent) => void, capture: boolean): void;
+  };
+};
+
+const rowKeys = new WeakMap<object, string>();
+export function registerRow(view: View | null, key: string) {
+  if (Platform.OS === "web" && view) rowKeys.set(view, key);
+}
+
+// Listen on the owner document so virtualizing the original row during a
+// long drag doesn't lose the release. Hit-test only registered sidebar rows.
+export function dragRow(handle: View, pointerId: number,
+  hover: (key: string | undefined, fraction: number) => void,
+  finish: (commit: boolean) => void,
+) {
+  if (Platform.OS !== "web") return;
+  const grip = handle as unknown as RowElement;
+  const doc = grip.ownerDocument;
+  let scroll = grip.parentElement;
+  while (scroll && scroll.scrollHeight <= scroll.clientHeight + 1) scroll = scroll.parentElement;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let delta = 0;
+  let point: DragEvent | undefined;
+
+  function hit(event: DragEvent) {
+    const { clientX: x, clientY: y } = event;
+    let node = doc.elementFromPoint(x, y);
+    while (node && !rowKeys.has(node)) node = node.parentElement;
+    if (!node) return hover(undefined, 0);
+    const bounds = node.getBoundingClientRect();
+    hover(rowKeys.get(node), (y - bounds.top) / (bounds.bottom - bounds.top));
+  }
+  function move(event: DragEvent) {
+    if (event.pointerId !== pointerId) return;
+    event.preventDefault();
+    point = event;
+    hit(event);
+    if (!scroll) return;
+    const { top, bottom, left, right } = scroll.getBoundingClientRect();
+    const { clientX: x, clientY: y } = event;
+    delta = x < left || x > right || y < top || y > bottom ? 0
+      : y < top + 24 ? -8 : y > bottom - 24 ? 8 : 0;
+    if (delta && !timer) {
+      timer = setInterval(() => {
+        if (scroll && point) {
+          scroll.scrollTop += delta;
+          hit(point);
+        }
+      }, 20);
+    } else if (!delta && timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  }
+  function up(event: DragEvent) {
+    if (event.pointerId !== pointerId) return;
+    hit(event);
+    cleanup();
+    finish(true);
+  }
+  function cancel() { cleanup(); finish(false); }
+  function key(event: KeyEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    }
+  }
+  function cleanup() {
+    clearInterval(timer);
+    doc.removeEventListener("pointermove", move, true);
+    doc.removeEventListener("pointerup", up, true);
+    doc.removeEventListener("pointercancel", cancel, true);
+    doc.removeEventListener("keydown", key, true);
+    doc.defaultView.removeEventListener("blur", cancel);
+  }
+  doc.addEventListener("pointermove", move, true);
+  doc.addEventListener("pointerup", up, true);
+  doc.addEventListener("pointercancel", cancel, true);
+  doc.addEventListener("keydown", key, true);
+  doc.defaultView.addEventListener("blur", cancel);
+  return cleanup;
+}
