@@ -40,8 +40,21 @@ async function openSidebar(browser, hosts, mobile = false) {
   const allow = page.getByRole("button", { name: /^(允许|Allow)$/ });
   await page.addLocatorHandler(allow, () => allow.click());
   await page.goto(hosts[0].origin);
-  if (mobile) await page.getByTestId("menu-button").tap();
-  await page.getByTestId("workspace-sidebar-tree").waitFor();
+  const sidebar = page.getByTestId("workspace-sidebar-tree");
+  if (mobile) {
+    const menu = page.getByTestId("menu-button");
+    await menu.tap();
+    // The app may replace the initial launch screen as hosts connect. Only
+    // retry if the menu button is still exposed, never tap through a drawer.
+    try {
+      await sidebar.waitFor({ timeout: 5000 });
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+      const exposed = await menu.tap({ trial: true, timeout: 1000 }).then(() => true, () => false);
+      if (exposed && !await sidebar.isVisible()) await menu.tap();
+    }
+  }
+  await sidebar.waitFor();
   await page.getByTestId("workspace-tree-search").click();
   await page.getByTestId("workspace-tree-search").blur();
   for (const host of hosts) await row(page, "host", host.serverId).waitFor();
@@ -136,6 +149,100 @@ async function expand(page, id) {
   if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
 }
 
+async function checkTreeControls(browser, hosts, shop, other, latest) {
+  const [local, remote] = hosts;
+  const page = await openSidebar(browser, hosts);
+  const id = name => page.getByTestId("workspace-" + name);
+  const agent = key => row(page, "agent", key);
+  const sort = async (level, mode) => {
+    await id("tree-sort").click();
+    await id("sort-tab-" + level).click();
+    await id("sort-" + mode).click();
+    await id("sort-" + mode).waitFor({ state: "hidden" });
+  };
+  const firstInShop = async key => {
+    // Don't depend on the localized title, status icons or another host's order.
+    await page.waitForFunction(({ shop, key }) => {
+      const ids = Array.from(document.querySelectorAll('[data-testid^="workspace-tree-"]'), el => el.dataset.testid);
+      const start = ids.indexOf("workspace-tree-workspace-" + shop);
+      return start >= 0 && ids.slice(start).find(value => value.startsWith("workspace-tree-agent-")) === "workspace-tree-agent-" + key;
+    }, { shop, key });
+  };
+  await row(page, "workspace", shop).waitFor();
+  await id("collapseAll").click();
+  await row(page, "workspace", shop).waitFor({ state: "hidden" });
+  await page.reload();
+  await row(page, "host", local.serverId).waitFor();
+  await page.locator('[data-testid="workspace-tree-host-' + local.serverId + '"][aria-expanded="false"]').waitFor();
+  await id("tree-search").fill("storefront");
+  await agent(latest).waitFor();
+  await id("tree-clear-search").click();
+  await row(page, "workspace", shop).waitFor({ state: "hidden" });
+  await id("expandAll").click();
+  await agent(latest).waitFor();
+  await page.reload();
+  await agent(latest).waitFor();
+  await sort("workspace", "oldest");
+  await sort("session", "newest");
+  await firstInShop(latest);
+  await sort("session", "recent");
+  await local.json("agent", "send", other, "Hold until canceled", "--no-wait");
+  await agent(other).getByTestId("workspace-tree-status-running").waitFor();
+  await firstInShop(other);
+  await id("tasks").click();
+  await id("tasks-host-" + remote.serverId).click();
+  assert.equal(await id("task-" + other).count(), 0);
+  await id("tasks-host-" + local.serverId).click();
+  await id("task-" + other).click();
+  await page.getByText("Hold until canceled", { exact: true }).first().waitFor();
+  await local.json("agent", "stop", other);
+  await local.json("agent", "send", other, "Test checkout");
+  await id("collapseAll").click();
+  await id("locate").click();
+  await agent(other).getByTestId("workspace-location-flash").waitFor();
+  const search = id("tree-search");
+  await search.fill("design-system");
+  await agent(other).waitFor({ state: "hidden" });
+  const localHeader = row(page, "host", local.serverId);
+  await localHeader.click();
+  assert.equal(await localHeader.getAttribute("aria-expanded"), "false");
+  await id("locate").click();
+  await agent(other).waitFor();
+  await id("restore-filters").click();
+  await agent(other).waitFor({ state: "hidden" });
+  assert.equal(await search.inputValue(), "design-system");
+  assert.equal(await localHeader.getAttribute("aria-expanded"), "false", "return to the collapsed search results");
+  await id("tree-clear-search").click();
+  await id("tree-sort").click();
+  await id("show-git").click();
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await id("tree-sort").click();
+  await id("sort-tab-workspace").click();
+  assert.equal(await id("sort-oldest").getAttribute("aria-checked"), "true");
+  await id("sort-tab-session").click();
+  assert.equal(await id("sort-recent").getAttribute("aria-checked"), "true");
+  assert.equal(await id("show-git").getAttribute("aria-checked"), "false");
+  await page.keyboard.press("Escape");
+  await page.locator('[data-testid="workspace-tree-host-' + local.serverId + '"][aria-expanded="false"]').waitFor();
+  await id("locate").click();
+  await agent(other).getByTestId("workspace-location-flash").waitFor();
+  await row(page, "workspace", shop, "-toggle").click();
+  await agent(other).waitFor({ state: "hidden" });
+  await row(page, "workspace", shop, "-toggle").click();
+  await agent(other).waitFor();
+  await page.reload();
+  await agent(other).waitFor();
+  await id("collapseAll").click();
+  await search.fill("storefront");
+  await row(page, "agent", latest, "-open").click();
+  await row(page, "agent", latest, "-open").and(page.locator('[aria-selected="true"]')).waitFor();
+  await id("tree-clear-search").click();
+  await row(page, "host", remote.serverId).waitFor();
+  await agent(latest).waitFor();
+  await page.context().close();
+}
+
 async function checkPopover(page, trigger, pointer = false) {
   const panel = page.getByTestId("workspace-sidebar-popover");
   await panel.waitFor();
@@ -218,6 +325,7 @@ test("Workspace Sidebar on two disposable Paseo hosts", async (t) => {
   const last = await remote.session(service, chinese ? "验证接口兼容性" : "Verify API compatibility", "Verify the API");
   const shopAgent = await local.session(shop, chinese ? "验证优惠码" : "Verify discount codes", "Verify discount codes");
 
+  await checkTreeControls(browser, hosts, shop, other, shopAgent);
   const page = await openSidebar(browser, hosts);
   await checkProjectSorting(page, local, docs, shop, docsAgent, shopAgent);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
@@ -450,6 +558,10 @@ test("Workspace Sidebar on two disposable Paseo hosts", async (t) => {
   await row(page, "agent", task).waitFor();
 
   const mobile = await openSidebar(browser, hosts, true);
+  await mobile.getByTestId("workspace-tree-sort").tap();
+  await mobile.getByTestId("workspace-sort-tab-session").tap();
+  assert.equal(await mobile.getByTestId("workspace-show-git").getAttribute("aria-checked"), "false");
+  await mobile.getByTestId("workspace-popover-close").tap();
   for (const id of [shop, docs, service]) await expand(mobile, id);
   await captureTree(mobile, row(mobile, "agent", last), "mobile");
   await row(mobile, "workspace", shop, "-open").getByTestId("workspace-row-labels").waitFor();
@@ -592,6 +704,7 @@ test("Workspace Sidebar on two disposable Paseo hosts", async (t) => {
   assert.equal(await workspaceButton(service).getAttribute("aria-checked"), "true");
   await workspaceButton(shop).click();
   await page.getByTestId("workspace-sidebar-tree").screenshot({ path: join(output, "selection.png") });
+  assert.ok(await page.getByTestId("workspace-tasks").isDisabled(), "task navigation must not discard a selection");
   await page.getByTestId("workspace-selection-archive").click();
   const active = await local.startBusySession(shop);
   const running = row(page, "agent", active.agentId).getByTestId("workspace-tree-status-running");
@@ -638,4 +751,17 @@ test("Workspace Sidebar on two disposable Paseo hosts", async (t) => {
   await workspaceButton(left).waitFor({ state: "hidden" });
   await workspaceButton(right).waitFor();
   assert.equal(await readFile(marker, "utf8"), "keep");
+  if (local.managed) {
+    const loose = await local.json("workspace", "create", "--isolation", "managed", "--title", "Scratch");
+    const ungrouped = page.getByTestId("workspace-tree-ungrouped-" + local.serverId);
+    await ungrouped.waitFor();
+    await workspaceButton(loose.workspaceId).waitFor();
+    await ungrouped.click();
+    await workspaceButton(loose.workspaceId).waitFor({ state: "hidden" });
+    await filter.click();
+    await page.getByTestId("workspace-filter-ungrouped-" + local.serverId).click();
+    await page.keyboard.press("Escape");
+    await workspaceButton(loose.workspaceId).waitFor();
+    await workspaceButton(right).waitFor({ state: "hidden" });
+  }
 });

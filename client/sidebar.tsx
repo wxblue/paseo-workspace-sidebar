@@ -15,7 +15,7 @@ import {
   type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { FlatList, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
 import * as pluginUi from "@getpaseo/plugin/client/ui";
 import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
@@ -28,7 +28,7 @@ import { messages } from "./messages";
 import { EMPTY_FILTERS, filterTree, type SidebarFilters } from "./filter";
 import { FilterResults } from "./filter-results";
 import { SidebarToolbar, type ToolbarPanel } from "./toolbar";
-import { aggregateGroupStatuses, isAgentActive, isWorking, sessionStatus, type SessionStatus } from "./status";
+import { summarizeTasks, isAgentActive, isWorking, sessionStatus, type SessionStatus } from "./status";
 import { StatusMark } from "./status-mark";
 import { fontSize } from "./theme";
 import { hostBackground, HostColorPicker, hostColors, selectedColor } from "./host-colors";
@@ -37,14 +37,19 @@ import { migrateFilters, type HostLabelChange } from "./labels";
 import { watchLabels, type LabelCatalog } from "../shared/labels";
 import { ClickPoint, CompactLayout, type Point } from "./popover";
 import { groupRefs, hostKey, visibleRows, withHostHeaders, workspaceLabel, type HostHeader, type TreeData, type TreeRow } from "./tree";
-import { sortProjects } from "./tree";
-import { projectActivity, projectSortPreferences, type ProjectSortOrder } from "./project-sort";
-import { useCompletedTurns } from "./activity";
+import { includeTarget, projectKey, sortProjects, withUngrouped, type RowRef } from "./tree";
+import { useExpansion } from "./expansion";
+import { GitStat, type DiffStat } from "./git-stat";
+import { PositionedList, type Locate } from "./positioned-list";
+import { activityTimes, compareChildren, defaultOrder, projectSortPreferences, type SortOptions } from "./project-sort";
+import { useCompletedTurns, useSessionPrompts } from "./activity";
 
 type RowProps = Pick<PluginSidebarViewProps, "theme" | "layout"> & {
   row: TreeRow;
   anchors: Map<string, View>;
   active: boolean;
+  flash: boolean;
+  count?: number;
   selecting: boolean;
   checked: boolean;
   renaming: boolean;
@@ -68,10 +73,6 @@ const ProjectIcon = (pluginUi as typeof pluginUi & {
 function sessionPin(metadata: Readonly<Record<string, unknown>>) {
   const value = metadata[SESSION_PIN];
   return typeof value === "string" ? value : "";
-}
-
-function byNewestPin(left: string | null, right: string | null) {
-  return (right ?? "").localeCompare(left ?? "");
 }
 
 function setMembership(current: Set<string>, key: string, included: boolean) {
@@ -103,45 +104,60 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
   const [toolbarPanel, setToolbarPanel] = useState<ToolbarPanel>(null);
   const anchors = useRef(new Map<string, View>()).current;
   const projects = useProjects({ orderBy: "displayName" });
-  const workspaceGroups = useWorkspaces({
-    where: (workspace) => !workspace.background,
-    groupBy: (workspace) => workspace.project.key,
-    orderBy: (left, right) => byNewestPin(left.pinnedAt, right.pinnedAt)
-      || (right.createdAt ?? "").localeCompare(left.createdAt ?? ""),
-  });
-  const activityGroups = useWorkspaces({
-    where: (workspace) => !workspace.background && workspace.indicator !== "done",
-    groupBy: (workspace) => [
-      JSON.stringify([workspace.project.key, workspace.indicator]),
-      JSON.stringify([hostKey(workspace.hostId), workspace.indicator]),
-    ],
-  });
+  const sortSettings = useSettings(projectSortPreferences);
+  const order = sortSettings.status === "ready" ? sortSettings.values : defaultOrder;
+  const recent = Object.values(order).includes("recent");
+  const turns = useCompletedTurns(recent);
+  const prompts = useSessionPrompts(order.session === "recent", hosts);
   const activityWorkspaces = useWorkspaces({
-    where: (workspace) => !workspace.background,
-    groupBy: (workspace) => JSON.stringify([workspace.project.key, workspace.lastPromptAt]),
+    where: workspace => recent && !workspace.background,
+    groupBy: workspace => JSON.stringify([projectKey(workspace), workspace.lastPromptAt]),
   });
+  const sessionGroups = useAgents({
+    where: agent => !agent.background,
+    groupBy: agent => JSON.stringify([agent.workspace.key, sessionStatus(agent)]),
+  });
+  const times = useMemo(() => {
+    const children = new Map<string, AgentRef[]>();
+    for (const { key, items } of sessionGroups) {
+      const [workspace] = JSON.parse(key) as [string];
+      const refs = children.get(workspace) ?? [];
+      refs.push(...items);
+      children.set(workspace, refs);
+    }
+    return activityTimes(activityWorkspaces, children, turns, prompts);
+  }, [activityWorkspaces, sessionGroups, turns, prompts]);
+  const workspaceGroups = useWorkspaces({
+    where: workspace => !workspace.background,
+    groupBy: projectKey,
+    orderBy: (a, b) => compareChildren(order.workspace, a, b, w => w.pinnedAt, w => workspaceLabel(w).label, times.folders),
+  });
+  const untitled = t("untitledAgent");
   const agentGroups = useAgents({
-    where: (agent) => !agent.background,
-    groupBy: (agent) => agent.workspace.key,
-    orderBy: (left, right) => byNewestPin(sessionPin(left.metadata), sessionPin(right.metadata))
-      || left.createdAt.localeCompare(right.createdAt),
+    where: agent => !agent.background,
+    groupBy: agent => agent.workspace.key,
+    orderBy: (a, b) => compareChildren(order.session, a, b, agent => sessionPin(agent.metadata),
+      agent => agent.title?.trim() || untitled, times.sessions),
   });
   const activeGroups = useAgents({
     where: isAgentActive,
     groupBy: (agent) => agent.workspace.key,
   });
+  const indicators = useWorkspaces({
+    where: workspace => !workspace.background && workspace.indicator !== "done",
+    groupBy: workspace => workspace.indicator,
+  });
   const workspaces = useMemo(() => groupRefs(workspaceGroups), [workspaceGroups]);
   const agents = useMemo(() => groupRefs(agentGroups), [agentGroups]);
-  const sortSettings = useSettings(projectSortPreferences);
-  const projectSort: ProjectSortOrder = sortSettings.status === "ready" ? sortSettings.values.order : "dictionary";
-  const turns = useCompletedTurns(projectSort === "recent");
-  const recentProjects = useMemo(() => projectActivity(activityWorkspaces, agents, turns), [activityWorkspaces, agents, turns]);
-  const orderedProjects = useMemo(() => sortProjects(projects, projectSort, recentProjects), [projects, projectSort, recentProjects]);
-  const groupStatuses = useMemo(() => aggregateGroupStatuses(activityGroups), [activityGroups]);
+  const orderedProjects = useMemo(() => withUngrouped(sortProjects(projects, order.order, times.projects), workspaces),
+    [projects, order.order, times.projects, workspaces]);
+  const summary = useMemo(() => summarizeTasks(workspaces, sessionGroups, indicators), [workspaces, sessionGroups, indicators]);
   const busyWorkspaces = useMemo(() => new Set(activeGroups.map(({ key }) => key)), [activeGroups]);
   const tree = useMemo(() => ({ projects: orderedProjects, workspaces, agents }), [orderedProjects, workspaces, agents]);
-  const [closedGroups, setClosedGroups] = useState(new Set<string>());
-  const [openWorkspaces, setOpenWorkspaces] = useState(new Set<string>());
+  const current = active.agent ?? active.workspace;
+  const expansion = useExpansion(layout.compact);
+  const [revealed, setRevealed] = useState(new Set<string>());
+  const [location, setLocation] = useState<(Locate & { restore: string[] }) | null>(null);
   const [collapsedResults, setCollapsedResults] = useState(new Set<string>());
   const [search, setSearch] = useState("");
   const query = useDeferredValue(search.trim());
@@ -171,7 +187,7 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
   const [remoteRenames, setRemoteRenames] = useState(new Set<string>());
   const subscription = useSubscription(activeRenames, {}, (keys) => setRemoteRenames(new Set(keys)));
   const failure = failures[0];
-  function isRenaming(ref: TreeRow["ref"]) {
+  function isRenaming(ref: RowRef) {
     const key = titleKey(ref.hostId, ref);
     return pending.has(key) || (subscription.status === "live" && remoteRenames.has(key));
   }
@@ -191,33 +207,59 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
   const pinning = useRef(new Set<string>());
   const expandResults = query.length > 0 || filters.providers.length > 0 || filters.statuses.length > 0 || filters.labels.length > 0;
   const filtering = expandResults || filters.hosts.length > 0 || filters.projects.length > 0;
-  const activeWorkspaceKey = active.workspace?.key;
-  const activeAgentKey = active.agent?.key;
-  const activeHostId = active.agent?.hostId ?? active.workspace?.hostId;
-  const activeProjectKey = activeWorkspaceKey
-    ? workspaceGroups.find((group) => group.items.some(({ key }) => key === activeWorkspaceKey))?.key
-    : undefined;
-
+  function reveal(ref: AgentRef | WorkspaceRef, manual: boolean) {
+    const key = ref.kind === "workspace" ? ref.key : agentGroups.find(group =>
+      group.items.some(item => item.key === ref.key))?.key;
+    const project = workspaceGroups.find(group => group.items.some(item => item.key === key))?.key;
+    if (!project || !key) return;
+    const path = [hostKey(ref.hostId), project, key];
+    // A new selection must stay visible when the search is cleared. Locating
+    // the existing selection inside a filter is only a temporary preview.
+    if (!filtering || !manual || current?.key !== ref.key) setRevealed(previous => new Set([...previous, ...path]));
+    setCollapsedResults(previous => new Set([...previous].filter(item => !path.includes(item))));
+    const restore = manual && filtering
+      ? [...new Set([...(location?.restore ?? []), ...path.filter(key => collapsedResults.has(key))])]
+      : [];
+    setLocation({ key: ref.key, manual, path, restore });
+  }
+  const lastCurrent = useRef<string | null>(null);
+  const activeParent = active.agent ? agentGroups.find(group => group.items.some(r => r.key === active.agent?.key))?.key
+    : active.workspace?.key;
+  const activeGroup = workspaceGroups.find(group => group.items.some(w => w.key === activeParent))?.key;
   useEffect(() => {
-    for (const key of [activeHostId && hostKey(activeHostId), activeProjectKey]) {
-      if (!key) continue;
-      setClosedGroups((current) => setMembership(current, key, false));
-      setCollapsedResults((current) => setMembership(current, key, false));
+    if (!current) { lastCurrent.current = null; setLocation(null); return; }
+    if (!activeGroup || !expansion.ready) return;
+    const identity = JSON.stringify([current.key, activeGroup, activeParent]);
+    if (lastCurrent.current === identity) return;
+    const restoring = !lastCurrent.current && expansion.savedActive === current.key;
+    lastCurrent.current = identity;
+    if (restoring) return;
+    if (location?.manual && location.key === current.key) return;
+    reveal(current, false);
+  }, [current, activeGroup, activeParent, expansion.ready, expansion.savedActive]);
+
+  function setExpanded(open: boolean) {
+    const groups = [...hosts.map(h => hostKey(h.serverId)), ...orderedProjects.map(p => p.key)];
+    const folders = [...workspaces.values()].flat().map(w => w.key);
+    setLocation(null);
+    if (filtering) {
+      setCollapsedResults(new Set(open ? [] : [...groups, ...folders]));
+    } else {
+      setRevealed(new Set());
+      expansion.change({ keys: groups, group: "closed", include: !open },
+        { keys: folders, group: "opened", include: open }, { active: open ? "" : current?.key ?? "" });
     }
-    if (activeWorkspaceKey) {
-      setOpenWorkspaces((current) => setMembership(current, activeWorkspaceKey, true));
-      setCollapsedResults((current) => setMembership(current, activeWorkspaceKey, false));
-    }
-  }, [activeHostId, activeProjectKey, activeWorkspaceKey, activeAgentKey]);
+  }
 
   function updateSearch(value: string) {
+    setLocation(null);
     setSearch(value);
     setCollapsedResults(new Set());
   }
 
-  async function setProjectSort(order: ProjectSortOrder) {
+  async function setOrder(next: SortOptions) {
     if (sortSettings.status !== "ready" || sortSettings.saving) return;
-    if (!await sortSettings.save({ order }, sortSettings.revision)) {
+    if (!await sortSettings.save(next, sortSettings.revision)) {
       // Another window may have changed the device preference. Refresh the
       // displayed order and revision before the user retries.
       await sortSettings.reload();
@@ -248,6 +290,7 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
     if (value.labels !== selectedLabels && (value.labels.length || selectedLabels.length)) {
       void saveLabels(showLabels, value.labels);
     }
+    setLocation(null);
     setFilters(value);
     setCollapsedResults(new Set());
   }
@@ -268,37 +311,72 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
     }
   }
 
-  function renderList(data: TreeData) {
-    const collapsed = expandResults ? collapsedResults : closedGroups;
-    const setCollapsed = expandResults ? setCollapsedResults : setClosedGroups;
-    function toggleGroup(key: string) {
-      setCollapsed((current) => setMembership(current, key, !current.has(key)));
+  function renderList(filtered: TreeData) {
+    const data = filtering && location?.manual ? includeTarget(tree, filtered, location.key, location.path) : filtered;
+    const outside = data !== filtered;
+    const temporary = filtering;
+    const closed = new Set([...expansion.closed].filter(key => !revealed.has(key)));
+    const opened = new Set([...expansion.opened, ...revealed]);
+    const collapsed = temporary ? collapsedResults : closed;
+    function toggleGroup(key: string, workspace = false) {
+      if (temporary) {
+        setCollapsedResults(current => setMembership(current, key, !current.has(key)));
+        return;
+      }
+      setRevealed(current => setMembership(current, key, false));
+      const opening = workspace ? !opened.has(key) : closed.has(key);
+      const edit = { keys: [key], group: workspace ? "opened" as const : "closed" as const,
+        include: workspace ? opening : !opening };
+      // Only an explicit collapse on the current path suppresses auto-reveal
+      // after reload. Git visibility and edits in other branches are unrelated.
+      const path = current && [hostKey(current.hostId), activeGroup, ...(active.agent ? [activeParent] : [])];
+      if (current && path?.includes(key)) {
+        const hidden = path.some(parent => parent && parent !== key
+          && (parent === activeParent ? !opened.has(parent) : closed.has(parent)));
+        expansion.change(edit, { active: !opening || hidden ? current.key : "" });
+      } else expansion.change(edit);
     }
     const rows = withHostHeaders(visibleRows(
-      data.projects, data.workspaces, data.agents, closedGroups, openWorkspaces,
-      expandResults ? collapsedResults : undefined,
+      data.projects, data.workspaces, data.agents, closed, opened,
+      temporary ? collapsedResults : undefined,
     ), hosts, collapsed);
-    const visible = rows.flatMap((row) => "ref" in row && row.ref.kind === "workspace" ? [row.ref] : []);
-    return (
-      <FlatList
-        data={rows}
-        keyExtractor={(row) => "ref" in row ? row.ref.key : row.key}
-        contentContainerStyle={{ paddingHorizontal: 6, paddingBottom: 12 }}
-        keyboardShouldPersistTaps="handled"
-        ListEmptyComponent={<Text style={{ margin: 12, color: theme.colors.foregroundMuted }}>
+    const visible = rows.flatMap(row => "ref" in row && row.ref.kind === "workspace" ? [row.ref] : []);
+    return <>
+      {outside && <Pressable accessibilityRole="button" testID="workspace-restore-filters" onPress={() => {
+        setCollapsedResults(previous => new Set([...previous, ...(location?.restore ?? [])]));
+        setLocation(null);
+      }}
+        style={{ padding: 8, backgroundColor: theme.colors.surface1 }}>
+        <Text style={{ fontSize: fontSize(theme, "sm", 13), color: theme.colors.accent }}>{t("hiddenTarget")} · {t("restoreFilters")}</Text>
+      </Pressable>}
+      <PositionedList data={rows} compact={layout.compact} request={location}
+        empty={<Text style={{ margin: 12, color: theme.colors.foregroundMuted }}>
           {t(filtering ? "noMatches" : "emptyProjects")}
         </Text>}
-        renderItem={({ item: row }) => {
+        renderRow={(row, flash) => {
           if (!("ref" in row)) {
             return <HostRow host={row} theme={theme} compact={layout.compact}
               backgroundColor={hostBackground(theme, selectedColor(colors, row.hostId))}
               openColors={(anchor, point) => setColorTarget({ host: row, anchor, point })}
-              status={row.expanded ? undefined : groupStatuses.get(row.key)} toggle={() => toggleGroup(row.key)} />;
+              status={row.expanded ? undefined : summary.groups.get(row.key)?.status} count={summary.groups.get(row.key)?.count} toggle={() => toggleGroup(row.key)} />;
           }
           const reference = row.ref;
+          const group = !row.expanded ? summary.groups.get(reference.key) : undefined;
+          if (reference.kind === "ungrouped") return <Pressable accessibilityRole="button"
+            testID={"workspace-tree-ungrouped-" + reference.hostId} aria-expanded={row.expanded}
+            onPress={() => toggleGroup(reference.key)}
+            style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 7, gap: 6, minHeight: layout.compact ? 44 : 32 }}>
+            <Icon name={row.expanded ? "ChevronDown" : "ChevronRight"} size={13} color={theme.colors.foregroundMuted} />
+            <View style={{ width: 16, height: 16 }}>
+              <Icon name="Folder" size={16} color={theme.colors.foregroundMuted} />
+              {group && group.status !== "done" && <StatusMark status={group.status} count={group.count}
+                theme={theme} backgroundColor={theme.colors.surface0} />}
+            </View>
+            <Text style={{ fontWeight: "600", fontSize: fontSize(theme, "sm", 13), color: theme.colors.foreground }}>{t("ungrouped")}</Text>
+          </Pressable>;
           const props: RowProps = {
-            row, theme, layout, anchors,
-            active: !selection && reference.key === (activeAgentKey ?? activeWorkspaceKey),
+            row, theme, layout, anchors, flash, count: group?.count,
+            active: !selection && reference.key === current?.key,
             selecting: !!selection,
             checked: selection?.refs.has(reference.key) ?? false,
             renaming: isRenaming(reference),
@@ -310,33 +388,27 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
               }
               if (selection) return;
               if (reference.kind === "workspace") {
-                setOpenWorkspaces((current) => setMembership(current, reference.key, true));
+                if (!temporary) setRevealed(keys => setMembership(keys, reference.key, true));
                 setCollapsedResults((current) => setMembership(current, reference.key, false));
                 navigation.openWorkspace(reference);
               }
               if (reference.kind === "agent") navigation.openAgent(reference);
             },
-            toggle: () => {
-              if (expandResults || reference.kind === "project") {
-                toggleGroup(reference.key);
-              } else if (reference.kind === "workspace") {
-                setOpenWorkspaces((current) => setMembership(current, reference.key, !current.has(reference.key)));
-              }
-            },
+            toggle: () => toggleGroup(reference.key, reference.kind === "workspace"),
             showMenu: (target, stage) => setMenu({ target, stage }),
             togglePin: (target) => { void togglePin(target); },
             newWorkspace: navigation.openProject,
           };
           switch (reference.kind) {
             case "project": return <ProjectRow {...props} reference={reference}
-              status={row.expandable && !row.expanded ? groupStatuses.get(reference.key) : undefined} />;
-            case "workspace": return <WorkspaceRow {...props} reference={reference} showLabels={showLabels}
+              status={group?.status} />;
+            case "workspace": return <WorkspaceRow {...props} reference={reference} showLabels={showLabels} showGit={expansion.showGit} groupStatus={group?.status}
               working={busyWorkspaces.has(reference.key)} />;
             case "agent": return <AgentRow {...props} reference={reference} />;
           }
         }}
       />
-    );
+    </>;
   }
 
   return (
@@ -351,7 +423,10 @@ export function Sidebar({ active, navigation, theme, layout, tasks }: PluginSide
         showLabels={showLabels} toggleLabels={() => void saveLabels(!showLabels, selectedLabels)}
         savingLabels={preferences.saving || preferences.status !== "ready"}
         hosts={hosts} projects={orderedProjects} filters={filters} setFilters={updateFilters}
-        projectSort={projectSort} setProjectSort={(order) => void setProjectSort(order)} />
+        order={order} setOrder={next => void setOrder(next)} setExpanded={setExpanded}
+        showGit={expansion.showGit} toggleGit={() => expansion.change({ git: !expansion.showGit })}
+        summary={summary} openTask={selection ? undefined : agent => { reveal(agent, true); navigation.openAgent(agent); }}
+        locate={current ? () => reveal(current, true) : undefined} />
       {expandResults
         ? <FilterResults data={tree} query={query} filters={filters} hosts={hosts}>{renderList}</FilterResults>
         : renderList(filtering ? filterTree(tree, filters, "", EMPTY_INDEX) : tree)}
@@ -392,13 +467,14 @@ function clickPoint({ clientX, clientY }: ContextPress): Point | undefined {
   return clientX && clientY ? { x: clientX, y: clientY } : undefined;
 }
 
-function HostRow({ host, theme, compact, status, toggle, backgroundColor, openColors }: {
+function HostRow({ host, theme, compact, status, count, toggle, backgroundColor, openColors }: {
   host: HostHeader;
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
   backgroundColor: string;
   openColors(anchor: View, point?: Point): void;
   status?: SessionStatus;
+  count?: number;
   toggle(): void;
 }) {
   const { colors } = theme;
@@ -440,7 +516,7 @@ function HostRow({ host, theme, compact, status, toggle, backgroundColor, openCo
       <Icon name={host.expanded ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foreground} />
       <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
         <Icon name="Server" size={14} color={colors.foreground} />
-        {status && status !== "done" && <StatusMark status={status} theme={theme} backgroundColor={backgroundColor} />}
+        {status && status !== "done" && <StatusMark status={status} theme={theme} count={count} backgroundColor={backgroundColor} />}
       </View>
       <Text numberOfLines={1} style={{
         flex: 1, color: colors.foreground, fontWeight: "600", fontSize: fontSize(theme, "sm", 12),
@@ -463,13 +539,15 @@ function ProjectRow({ reference, status, ...props }: RowProps & { reference: Pro
   />;
 }
 
-function WorkspaceRow({ reference, working, showLabels, ...props }: RowProps & {
+function WorkspaceRow({ reference, working, showLabels, showGit, groupStatus, ...props }: RowProps & {
   reference: WorkspaceRef;
   working: boolean;
   showLabels: boolean;
+  showGit: boolean;
+  groupStatus?: SessionStatus;
 }) {
-  const workspace = useWorkspace(reference, ({ directory, name, branch, title, pinnedAt, archivingAt, indicator, labels }) => ({
-    directory, name, branch, title, pinnedAt, archivingAt, indicator, labels,
+  const workspace = useWorkspace(reference, ({ directory, name, branch, title, pinnedAt, archivingAt, indicator, labels, diffStat, projectKind }) => ({
+    directory, name, branch, title, pinnedAt, archivingAt, indicator, labels, diff: showGit && (branch || projectKind === "git") ? diffStat : null,
   }));
   if (!workspace) return null;
   const { base, label } = workspaceLabel(workspace);
@@ -482,7 +560,8 @@ function WorkspaceRow({ reference, working, showLabels, ...props }: RowProps & {
     }}
     icon={<Icon name={workspace.branch ? "GitBranch" : "Folder"} size={16} color={props.theme.colors.foregroundMuted} />}
     labels={showLabels ? workspace.labels : undefined}
-    status={props.row.expanded ? undefined : workspace.indicator}
+    diff={workspace.diff}
+    status={props.row.expanded ? undefined : groupStatus ?? workspace.indicator}
   />;
 }
 
@@ -506,8 +585,8 @@ function AgentRow({ reference, ...props }: RowProps & { reference: AgentRef }) {
 }
 
 function SidebarRow({
-  target, row, active, selecting, checked, renaming, startAutomatic, theme, layout, open, toggle, showMenu, togglePin, newWorkspace, icon, status, labels, anchors,
-}: RowProps & { target: MenuTarget; icon: ReactNode; status?: SessionStatus; labels?: readonly string[] }) {
+  target, row, active, selecting, checked, renaming, startAutomatic, theme, layout, open, toggle, showMenu, togglePin, newWorkspace, icon, status, labels, anchors, count, flash, diff,
+}: RowProps & { target: MenuTarget; icon: ReactNode; status?: SessionStatus; labels?: readonly string[]; diff?: DiffStat | null }) {
   const { t } = useTranslation(messages);
   const { label, reference } = target;
   const { colors } = theme;
@@ -557,6 +636,9 @@ function SidebarRow({
         backgroundColor: rowBackground,
       }}
     >
+      {flash && <View testID="workspace-location-flash" pointerEvents="none" style={{
+        position: "absolute", top: 0, bottom: 0, left: 0, right: 0, borderColor: colors.accent, borderWidth: 1, borderRadius: 6,
+      }} />}
       {reference.kind === "workspace" && (
         row.expandable
           ? <Pressable accessibilityRole="button" accessibilityLabel={t("disclosure", { name: label })}
@@ -595,7 +677,7 @@ function SidebarRow({
             <View style={{ position: "relative", width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
               {checkbox ? <Icon name={checked ? "SquareCheck" : "Square"} size={16}
                 color={checked ? colors.accent : colors.foregroundMuted} /> : icon}
-              {status && status !== "done" && <StatusMark status={status} theme={theme}
+              {status && status !== "done" && <StatusMark status={status} theme={theme} count={count}
                 backgroundColor={pressed ? colors.surface2 : rowBackground} />}
             </View>
             <Text
@@ -607,6 +689,7 @@ function SidebarRow({
             >
               {label}
             </Text>
+            {diff && !shortcuts && !renaming && <GitStat diff={diff} theme={theme} />}
             {!!labels?.length && <WorkspaceLabels labels={labels} hostId={reference.hostId} theme={theme} minimal={shortcuts || renaming} />}
             {renaming && <ActivityIndicator testID={testID + "-renaming"} size="small" color={colors.accent}
               accessibilityLiveRegion="polite" accessibilityLabel={t("renaming")} />}

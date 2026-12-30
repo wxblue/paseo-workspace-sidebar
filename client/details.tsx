@@ -124,6 +124,8 @@ export function SidebarDetails({ controller, ...props }: DisplayProps & { contro
   const actions = [
     ["ListFilter", "guideSearch", "guideSearchBody"],
     ["ArrowDownAZ", "sortProjects", "guideSortBody"],
+    ["LocateFixed", "locate", "guideLocateBody"],
+    ["Inbox", "tasks", "guideTasksBody"],
     ["Tag", "manageLabels", "guideLabelsBody"],
     ["GitBranch", "guideTitle", "guideTitleBody"],
     ["Sparkles", "guideAI", "guideAIBody"],

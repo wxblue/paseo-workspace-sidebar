@@ -1,5 +1,5 @@
 import {
-  useAgents, useProject, useTranslation, useWorkspaces, type PluginHostSummary, type PluginSidebarViewProps, type ProjectRef,
+  useAgents, useProject, useTranslation, useWorkspaces, type PluginHostSummary, type PluginSidebarViewProps, type ProjectRef, type AgentRef,
 } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { useContext, useRef, useState, type ReactNode } from "react";
@@ -12,10 +12,13 @@ import { Catalog, LabelDot } from "./label-display";
 import { LabelManager } from "./label-manager";
 import { SESSION_STATUSES } from "./status";
 import { fontSize } from "./theme";
-import type { ProjectSortOrder } from "./project-sort";
+import type { ChildOrder, SortOptions } from "./project-sort";
+import type { ProjectGroup } from "./tree";
+import type { Task } from "./status";
+import { TaskSummary } from "./task-summary";
 
 type Theme = PluginSidebarViewProps["theme"];
-export type ToolbarPanel = "sort" | "filter" | null;
+export type ToolbarPanel = "sort" | "filter" | "tasks" | null;
 interface LabelControls {
   retryCatalog(): void;
   retryMigration?: () => void;
@@ -26,7 +29,7 @@ interface LabelControls {
 
 export function SidebarToolbar({
   theme, compact, query, setQuery, hosts, projects, filters, setFilters, panel, setPanel,
-  projectSort, setProjectSort, sortDisabled, ...labelControls
+  order, setOrder, sortDisabled, showGit, toggleGit, summary, openTask, locate, setExpanded, ...labelControls
 }: LabelControls & {
   panel: ToolbarPanel;
   setPanel(value: ToolbarPanel): void;
@@ -36,16 +39,24 @@ export function SidebarToolbar({
   query: string;
   setQuery(value: string): void;
   hosts: readonly PluginHostSummary[];
-  projects: readonly ProjectRef[];
+  projects: readonly ProjectGroup[];
   filters: SidebarFilters;
   setFilters(next: SidebarFilters): void;
-  projectSort: ProjectSortOrder;
-  setProjectSort(next: ProjectSortOrder): void;
+  order: SortOptions;
+  setOrder(next: SortOptions): void;
+  showGit: boolean;
+  toggleGit(): void;
+  summary: { pending: number; tasks: readonly Task[] };
+  openTask?: (agent: AgentRef) => void;
+  locate?: () => void;
+  setExpanded(open: boolean): void;
 }) {
   const { t } = useTranslation(messages);
   const { colors } = theme;
   const filterButton = useRef<View>(null);
   const sortButton = useRef<View>(null);
+  const taskButton = useRef<View>(null);
+  const running = summary.tasks.filter(task => task.status === "running").length;
   const sortOpen = panel === "sort";
   const filtered = Object.values(filters).some((values) => values.length > 0);
   return (
@@ -109,42 +120,84 @@ export function SidebarToolbar({
           <Icon name="ListFilter" size={16} color={filtered ? colors.accent : colors.foregroundMuted} />
         </Pressable>
       </View>
-      {sortOpen && <SortDialog anchor={sortButton.current} theme={theme} order={projectSort}
-        onSelect={(next) => { setProjectSort(next); setPanel(null); }} onClose={() => setPanel(null)} />}
+      <View style={{ flexDirection: "row", gap: 2, alignItems: "center", paddingHorizontal: 6, paddingBottom: 3 }}>
+        <Pressable ref={taskButton} testID="workspace-tasks" accessibilityRole="button" aria-expanded={panel === "tasks"}
+          accessibilityLabel={t("tasks")} disabled={!openTask} onPress={() => setPanel("tasks")}
+          style={({ pressed }) => ({ flex: 1, flexDirection: "row", gap: 6, alignItems: "center", minHeight: compact ? 40 : 28,
+            borderRadius: 5, paddingHorizontal: 5, opacity: openTask ? 1 : 0.5, backgroundColor: pressed || panel === "tasks" ? colors.surface2 : undefined })}>
+          <Icon name="Inbox" size={15} color={summary.pending ? colors.statusWarning : colors.foregroundMuted} />
+          <Text numberOfLines={1} testID="workspace-pending" style={{ color: summary.pending ? colors.foreground : colors.foregroundMuted, fontSize: fontSize(theme, "sm", 13) }}>
+            {t("pendingCount", { count: summary.pending })}
+          </Text>
+          {running > 0 && <Text numberOfLines={1} style={{ fontSize: fontSize(theme, "sm", 13), color: colors.foregroundMuted, flexShrink: 1 }}>
+            {t("runningCount", { count: running })}
+          </Text>}
+          <Icon name="ChevronDown" size={12} color={colors.foregroundMuted} />
+        </Pressable>
+        {([
+          ["locate", "LocateFixed", locate],
+          ["collapseAll", "ChevronsDownUp", () => setExpanded(false)],
+          ["expandAll", "ChevronsUpDown", () => setExpanded(true)],
+        ] as const).map(([name, icon, action]) => <Pressable key={name} accessibilityLabel={t(name)} accessibilityRole="button"
+          testID={"workspace-" + name} disabled={!action} onPress={action}
+          style={({ pressed }) => ({ width: compact ? 40 : 28, height: compact ? 40 : 28, borderRadius: 5,
+            alignItems: "center", justifyContent: "center", opacity: action ? 1 : 0.4, backgroundColor: pressed ? colors.surface2 : undefined })}>
+          <Icon name={icon} size={15} color={colors.foregroundMuted} />
+        </Pressable>)}
+      </View>
+      {panel === "tasks" && openTask && <TaskSummary anchor={taskButton.current} theme={theme} hosts={hosts} tasks={summary.tasks}
+        onOpen={openTask} onClose={() => setPanel(null)} />}
+      {sortOpen && <SortDialog anchor={sortButton.current} theme={theme} order={order} showGit={showGit} toggleGit={toggleGit}
+        onSelect={(next) => { setOrder(next); setPanel(null); }} onClose={() => setPanel(null)} />}
       {panel === "filter" && <FilterDialog anchor={filterButton.current} {...labelControls} theme={theme} hosts={hosts} projects={projects} filters={filters}
         setFilters={setFilters} onClose={() => setPanel(null)} />}
     </>
   );
 }
 
-function SortDialog({ anchor, theme, order, onSelect, onClose }: {
+function SortDialog({ anchor, theme, order, onSelect, onClose, showGit, toggleGit }: {
   anchor: View | null;
   theme: Theme;
-  order: ProjectSortOrder;
-  onSelect(next: ProjectSortOrder): void;
+  order: SortOptions;
+  onSelect(next: SortOptions): void;
   onClose(): void;
+  showGit: boolean;
+  toggleGit(): void;
 }) {
   const { t } = useTranslation(messages);
-  return <Popover title={t("sortProjects")} anchor={anchor} theme={theme} onClose={onClose} width={190} preferredHeight={150}>
-    {(["dictionary", "recent"] as const).map((value) => (
-      <Pressable key={value} accessibilityRole="radio" aria-checked={order === value}
-        testID={"workspace-sort-" + value} onPress={() => onSelect(value)}
-        style={({ pressed }) => ({
-          minHeight: 32, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, borderRadius: 5,
-          backgroundColor: pressed ? theme.colors.surface2 : undefined,
-        })}>
-        <Icon name={order === value ? "CircleCheck" : "Circle"} size={15}
-          color={order === value ? theme.colors.accent : theme.colors.foregroundMuted} />
-        <Text style={{ color: theme.colors.foreground, fontSize: fontSize(theme, "sm", 13) }}>{t(value === "dictionary" ? "sortDictionary" : "sortRecent")}</Text>
-      </Pressable>
-    ))}
+  const [level, setLevel] = useState<keyof SortOptions>("order");
+  const options: ChildOrder[] = level === "order" ? ["dictionary", "recent"] : ["dictionary", "recent", "newest", "oldest"];
+  const names = { dictionary: "sortDictionary", recent: "sortRecent", newest: "sortNewest", oldest: "sortOldest" } as const;
+  const { colors } = theme;
+  const size = fontSize(theme, "sm", 13);
+  return <Popover title={t("sortProjects")} anchor={anchor} theme={theme} onClose={onClose} width={308} preferredHeight={330}>
+    <View style={{ flexDirection: "row", borderRadius: 7, backgroundColor: colors.surface2, padding: 3 }}>
+      {([["order", "projects"], ["workspace", "workspaces"], ["session", "sessions"]] as const).map(([id, name]) =>
+        <Pressable key={id} accessibilityRole="tab" aria-selected={id === level} testID={"workspace-sort-tab-" + id}
+          onPress={() => setLevel(id)} style={{ flex: 1, borderRadius: 5, justifyContent: "center", alignItems: "center",
+            minHeight: 32, backgroundColor: level === id ? colors.surface1 : undefined }}>
+          <Text numberOfLines={1} adjustsFontSizeToFit style={{ color: level === id ? colors.foreground : colors.foregroundMuted, fontSize: size }}>{t(name)}</Text>
+        </Pressable>)}
+    </View>
+    {options.map(value => <Pressable key={value} accessibilityRole="radio" aria-checked={order[level] === value}
+      testID={"workspace-sort-" + value} onPress={() => onSelect({ ...order, [level]: value })}
+      style={({ pressed }) => ({ minHeight: 32, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8,
+        borderRadius: 5, backgroundColor: pressed ? colors.surface2 : undefined })}>
+      <Icon name={order[level] === value ? "CircleCheck" : "Circle"} size={15} color={order[level] === value ? colors.accent : colors.foregroundMuted} />
+      <Text style={{ color: colors.foreground, fontSize: size }}>{t(names[value])}</Text>
+    </Pressable>)}
+    <Pressable accessibilityRole="switch" aria-checked={showGit} onPress={toggleGit} testID="workspace-show-git"
+      style={{ flexDirection: "row", alignItems: "center", minHeight: 38, gap: 8, paddingHorizontal: 8, borderTopWidth: 1, borderColor: colors.border }}>
+      <Icon name={showGit ? "SquareCheck" : "Square"} size={15} color={showGit ? colors.accent : colors.foregroundMuted} />
+      <Text style={{ fontSize: size, color: colors.foreground }}>{t("showGit")}</Text>
+    </Pressable>
   </Popover>;
 }
 
 function FilterDialog({ anchor, hosts, projects, theme, filters, setFilters, onClose, showLabels, toggleLabels, savingLabels, retryCatalog, retryMigration }: LabelControls & {
   anchor: View | null;
   hosts: readonly PluginHostSummary[];
-  projects: readonly ProjectRef[];
+  projects: readonly ProjectGroup[];
   theme: Theme;
   filters: SidebarFilters;
   setFilters(next: SidebarFilters): void;
@@ -177,7 +230,11 @@ function FilterDialog({ anchor, hosts, projects, theme, filters, setFilters, onC
             onPress={() => toggle("hosts", serverId)} testID={"workspace-filter-host-" + serverId} />)}
         </FilterGroup>}
         {projects.length > 0 && <FilterGroup title={t("projects")} theme={theme}>
-          {projects.map((project) => <ProjectChip key={project.key} project={project} theme={theme}
+          {projects.map((project) => project.kind === "ungrouped"
+            ? <Chip key={project.key} theme={theme} selected={filters.projects.includes(project.key)}
+                testID={"workspace-filter-ungrouped-" + project.hostId} onPress={() => toggle("projects", project.key)}
+                name={t("ungrouped") + (hosts.length > 1 ? " · " + (labels.get(project.hostId) || project.hostId) : "")} />
+            : <ProjectChip key={project.key} project={project} theme={theme}
             hostLabel={hosts.length > 1 ? labels.get(project.hostId) || project.hostId : undefined}
             selected={filters.projects.includes(project.key)} onPress={() => toggle("projects", project.key)} />)}
         </FilterGroup>}

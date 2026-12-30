@@ -3,9 +3,11 @@ import test from "node:test";
 import { groupRefs, hostKey, sortProjects, visibleRows, withHostHeaders, workspaceLabel, type HostHeader } from "../client/tree";
 import { EMPTY_FILTERS, filterTree, type FilterIndex } from "../client/filter";
 import { labelChoices, labelHue } from "../client/labels";
-import { aggregateGroupStatuses, isAgentActive, sessionStatus, type SessionStatus } from "../client/status";
+import { summarizeTasks, isAgentActive, sessionStatus, type SessionStatus } from "../client/status";
 import { archiveSelected, selectWorkspace } from "../client/selection";
-import { activityKey, projectActivity } from "../client/project-sort";
+import { activityKey, activityTimes, compareChildren, projectSortPreferences } from "../client/project-sort";
+import { createSessionPrompts } from "../client/session-prompts";
+import { includeTarget, projectKey, withUngrouped } from "../client/tree";
 import { recordEnd } from "../shared/activity";
 import { registerActivity } from "../server/activity";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -150,6 +152,130 @@ test("host sections follow app order and keep identically identified projects se
   assert.deepEqual(filtered, [{ ...headers[0], expanded: false }]);
 });
 
+test("ungrouped sections are host-local, searchable, last and disappear after assignment", () => {
+  const project = ref("project", "example");
+  const x = ref("workspace", "one");
+  const y = ref("workspace", "one", "other");
+  const keys = [x, y].map(w => projectKey({ hostId: w.hostId, project: null }));
+  const workspaces = new Map([[keys[0], [x]], [keys[1], [y]]]);
+  const projects = withUngrouped([project], workspaces);
+  assert.deepEqual(projects.map(p => p.key), [project.key, ...keys]);
+  const index = { projectText: new Map([[keys[1], "Ungrouped other"]]),
+    workspaceText: new Map(), workspaceLabels: new Map(), session: new Map() };
+  const data = { projects, workspaces, agents: new Map() };
+  const filtered = filterTree(data, { ...EMPTY_FILTERS, projects: [keys[1]] }, "ungrouped", index);
+  assert.deepEqual(filtered.projects, [projects[2]]);
+  assert.deepEqual(filtered.workspaces.get(keys[1]), [y]);
+  workspaces.delete(keys[0]);
+  workspaces.set(projectKey({ hostId: x.hostId, project }), [x]);
+  assert.deepEqual(withUngrouped([project], workspaces), [project, projects[2]]);
+});
+
+test("task totals count sessions once and aggregate only the most urgent badge at each level", () => {
+  const w = ref("workspace", "w"), z = ref("workspace", "z", "other");
+  const items = ["needs_input", "needs_input", "failed", "attention", "running", "waiting", "done"].map((status, i) =>
+    ({ key: JSON.stringify([w.key, status]), items: [ref("agent", String(i))] }));
+  items.push({ key: JSON.stringify([z.key, "running"]), items: [ref("agent", "0", z.hostId)] });
+  const summary = summarizeTasks(new Map([["p", [w]], ["q", [z]]]), items);
+  assert.equal(summary.pending, 4);
+  assert.equal(summary.tasks.length, 7);
+  for (const key of ["p", w.key, hostKey(w.hostId)]) {
+    assert.deepEqual(summary.groups.get(key), { status: "needs_input", count: 2 });
+  }
+  assert.deepEqual(summary.groups.get(hostKey(z.hostId)), { status: "running", count: 1 });
+});
+
+test("native workspace badges reach folded ancestors before agent data arrives, without inflating task counts", () => {
+  const w = ref("workspace", "pending");
+  const workspaces = new Map([["p", [w]]]);
+  const indicators = [{ key: "needs_input", items: [w] }];
+  const loading = summarizeTasks(workspaces, [], indicators);
+  assert.equal(loading.groups.get("p")?.status, "needs_input");
+  assert.equal(loading.groups.get(hostKey(w.hostId))?.status, "needs_input");
+  assert.equal(loading.pending, 0);
+  assert.equal(loading.tasks.length, 0);
+  const loaded = summarizeTasks(workspaces, [
+    { key: JSON.stringify([w.key, "running"]), items: [ref("agent", "a")] },
+  ], indicators);
+  assert.deepEqual(loaded.groups.get("p"), { status: "running", count: 1 });
+});
+
+test("v0.3 project preference, pin priority and all child sort orders", () => {
+  assert.deepEqual(projectSortPreferences.schema.parse({ order: "recent" }),
+    { order: "recent", workspace: "newest", session: "oldest" });
+  const rows = ["Bravo", "Alpha", "Zulu"].map((title, index) => ({
+    title, createdAt: "0" + index, ref: ref("agent", title), pin: index === 2 ? "01" : null,
+  }));
+  const stamps = new Map([[rows[0].ref.key, "09"], [rows[1].ref.key, "07"]]);
+  const order = (mode: Parameters<typeof compareChildren>[0]) => [...rows].sort((a, b) =>
+    compareChildren(mode, a, b, r => r.pin, r => r.title, stamps)).map(r => r.title);
+  assert.deepEqual(order("dictionary"), ["Zulu", "Alpha", "Bravo"]);
+  assert.deepEqual(order("recent"), ["Zulu", "Bravo", "Alpha"]);
+  assert.deepEqual(order("oldest"), ["Zulu", "Bravo", "Alpha"]);
+  assert.deepEqual(order("newest"), ["Zulu", "Alpha", "Bravo"]);
+});
+
+test("a prompt advances its own session, workspace and project without touching siblings", () => {
+  const a = ref("agent", "a"), b = ref("agent", "b");
+  const w = ref("workspace", "w"), z = ref("workspace", "z");
+  const times = activityTimes([{ key: JSON.stringify(["p", "06"]), items: [w] },
+    { key: JSON.stringify(["p", "03"]), items: [z] }], new Map([[w.key, [a, b]]]),
+    new Map([[activityKey(b.hostId, b.id), "05"]]), new Map([[activityKey(a.hostId, a.id), "06"]]));
+  assert.deepEqual([...times.sessions.values()], ["06", "05"]);
+  assert.deepEqual([...times.folders.values()], ["06", "03"]);
+  assert.equal(times.projects.get("p"), "06");
+});
+
+test("toggling session recency cannot reorder parents while the two SDK snapshots are out of sync", () => {
+  const w = ref("workspace", "one"), a = ref("agent", "a");
+  const key = activityKey(a.hostId, a.id);
+  const times = (prompts: Map<string, string>) => activityTimes(
+    [{ key: JSON.stringify(["p", "03"]), items: [w] }], new Map([[w.key, [a]]]),
+    new Map([[key, "05"]]), prompts);
+  const before = times(new Map()), after = times(new Map([[key, "09"]]));
+  assert.equal(after.sessions.get(a.key), "09");
+  assert.equal(before.folders.get(w.key), "05");
+  assert.deepEqual(after.folders, before.folders);
+  assert.deepEqual(after.projects, before.projects);
+});
+
+test("reconnecting one host keeps other session timestamps and ignores late pages from the previous connection", async () => {
+  const connections: string[] = [], released: string[] = [];
+  const entry = (at: string) => ({ entries: [{ agent: { id: "same", lastUserMessageAt: at } }], pageInfo: {} });
+  let finish!: (page: ReturnType<typeof entry>) => void;
+  const late = new Promise<ReturnType<typeof entry>>(resolve => { finish = resolve; });
+  let oldSignal: AbortSignal | undefined;
+  function client(id: string) {
+    const first = !connections.includes(id) && id === "remote";
+    connections.push(id);
+    return { agents: { list: async ({ page, signal }: { page: { cursor?: string }; signal: AbortSignal }) => {
+      if (page.cursor) { oldSignal = signal; return late; }
+      return {
+        ...entry(id === "local" ? "05" : first ? "01" : "03"), pageInfo: { nextCursor: first ? "next" : null },
+        subscription: { subscribe: () => () => {}, release: async () => { released.push(id); } },
+      };
+    } } };
+  }
+  const snapshots: Map<string, string>[] = [];
+  const sources = createSessionPrompts(client as unknown as Parameters<typeof createSessionPrompts>[0], values => snapshots.push(values));
+  sources.sync(new Set(["local", "remote"]));
+  await Promise.resolve();
+  sources.sync(new Set(["local"]));
+  assert.equal(oldSignal?.aborted, true);
+  assert.equal(snapshots.at(-1)?.size, 1);
+  sources.sync(new Set(["remote", "local"]));
+  await Promise.resolve();
+  finish(entry("99"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(connections, ["local", "remote", "remote"]);
+  assert.ok(snapshots.every(times => times.get(activityKey("local", "same")) === "05"));
+  assert.equal(snapshots.at(-1)?.get(activityKey("remote", "same")), "03");
+  sources.sync(new Set());
+  assert.equal(snapshots.at(-1)?.size, 0);
+  sources.dispose();
+  assert.deepEqual(released, ["remote", "local", "remote"]);
+});
+
 test("projects can sort by recent activity while keeping dictionary order as default", () => {
   const first = ref("project", "first");
   const second = ref("project", "second");
@@ -167,11 +293,11 @@ test("prompt times and confirmed completions sort independently of rendered agen
   const agents = new Map([[wa.key, [aa]], [wb.key, [ab]]]);
   const turns = new Map<string, string>();
   function snapshot(promptA: string, promptB: string) {
-    const recent = projectActivity([
+    const recent = activityTimes([
       { key: JSON.stringify([a.key, promptA]), items: [wa] },
       { key: JSON.stringify([b.key, promptB]), items: [wb] },
-    ], agents, turns);
-    return sortProjects([a, b], "recent", recent);
+    ], agents, turns, new Map());
+    return sortProjects([a, b], "recent", recent.projects);
   }
   assert.deepEqual(snapshot("01", "03"), [b, a]);
   assert.deepEqual(snapshot("05", "03"), [a, b]);
@@ -294,20 +420,39 @@ test("collapsed hosts and projects use their most urgent workspace status", () =
   const local = ref("project", "p", "local");
   const remote = ref("project", "p", "remote");
   const waiting = ref("project", "waiting", "local");
-  const group = (projectKey: string, status: SessionStatus) => ({ key: JSON.stringify([projectKey, status]) });
+  const workspaces = new Map<string, WorkspaceRef[]>();
+  function group(project: typeof local, status: SessionStatus) {
+    const workspace = ref("workspace", project.id + status, project.hostId);
+    workspaces.set(project.key, [...(workspaces.get(project.key) ?? []), workspace]);
+    return { key: JSON.stringify([workspace.key, status]), items: [ref("agent", workspace.id, project.hostId)] };
+  }
   const grouped = [
-    group(local.key, "running"),
-    group(local.key, "attention"),
-    group(remote.key, "failed"),
-    group(remote.key, "needs_input"),
-    group(waiting.key, "attention"),
-    group(waiting.key, "waiting"),
-    group(hostKey("local"), "waiting"),
-    group(hostKey("local"), "running"),
-    group(hostKey("remote"), "needs_input"),
+    group(local, "running"), group(local, "attention"),
+    group(remote, "failed"), group(remote, "needs_input"),
+    group(waiting, "attention"), group(waiting, "waiting"),
   ];
-  assert.deepEqual(aggregateGroupStatuses(grouped), new Map([
+  const { groups } = summarizeTasks(workspaces, grouped);
+  const statuses = new Map([...groups].filter(([key]) => workspaces.has(key) || key.startsWith("host:"))
+    .map(([key, group]) => [key, group.status]));
+  assert.deepEqual(statuses, new Map([
     [local.key, "running"], [remote.key, "needs_input"], [waiting.key, "waiting"],
     [hostKey("local"), "running"], [hostKey("remote"), "needs_input"],
   ]));
+});
+
+test("locating a hidden session restores just that path, even when project filters retain full child maps", () => {
+  const project = ref("project", "p"), other = ref("project", "q");
+  const w = ref("workspace", "w"), sibling = ref("workspace", "other");
+  const target = ref("agent", "target"), hidden = ref("agent", "hidden");
+  const tree = { projects: [project, other], workspaces: new Map([[project.key, [w, sibling]]]),
+    agents: new Map([[w.key, [target, hidden]]]) };
+  const filtered = { ...tree, projects: [other] };
+  const path = [hostKey(w.hostId), project.key, w.key];
+  const result = includeTarget(tree, filtered, target.key, path);
+  assert.deepEqual(result.projects, tree.projects);
+  assert.deepEqual(result.workspaces.get(project.key), [w]);
+  assert.deepEqual(result.agents.get(w.key), [target]);
+  assert.deepEqual(filtered.agents.get(w.key), [target, hidden]);
+  assert.equal(includeTarget(tree, filtered, "gone", path), filtered);
+  assert.equal(includeTarget(tree, result, target.key, path), result);
 });

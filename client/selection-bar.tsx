@@ -114,7 +114,7 @@ function SelectedWorkspace({ reference, host, error, theme }: {
   const workspace = useWorkspace(reference);
   return <View testID="workspace-selection-target" style={{ gap: 3 }}>
     <Text style={{ fontSize: fontSize(theme, "sm", 13), color: colors.foreground }}>
-      {host} · {workspace ? workspace.projectDisplayName + " / " + workspaceLabel(workspace).label : reference.id}
+      {host} · {workspace ? (workspace.projectDisplayName || t("ungrouped")) + " / " + workspaceLabel(workspace).label : reference.id}
     </Text>
     {workspace && <Text style={{ fontSize: fontSize(theme, "sm", 13), color: colors.foregroundMuted }}>{workspace.directory}</Text>}
     {error && <Text accessibilityRole="alert" style={{ fontSize: fontSize(theme, "sm", 13), color: colors.statusDanger }}>{t(error)}</Text>}

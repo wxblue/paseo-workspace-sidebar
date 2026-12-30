@@ -1,10 +1,25 @@
 import type { AgentRef, PluginHostSummary, ProjectRef, WorkspaceRef } from "@getpaseo/plugin/client";
 
 export type RowRef = ProjectRef | WorkspaceRef | AgentRef;
+export type ProjectGroup = ProjectRef | { kind: "ungrouped"; hostId: string; key: string };
+
+export function projectKey(workspace: { hostId: string; project: ProjectRef | null }) {
+  return workspace.project?.key ?? "ungrouped:" + workspace.hostId;
+}
+
+export function withUngrouped(projects: readonly ProjectRef[], workspaces: Groups<WorkspaceRef>): ProjectGroup[] {
+  const result: ProjectGroup[] = [...projects];
+  for (const [key, items] of workspaces) {
+    if (items.length && key === projectKey({ hostId: items[0].hostId, project: null })) {
+      result.push({ kind: "ungrouped", key, hostId: items[0].hostId });
+    }
+  }
+  return result;
+}
 type Groups<Ref> = ReadonlyMap<string, readonly Ref[]>;
 
 export interface TreeRow {
-  ref: RowRef;
+  ref: RowRef | ProjectGroup;
   expandable: boolean;
   expanded: boolean;
 }
@@ -18,9 +33,31 @@ export interface HostHeader {
 }
 
 export interface TreeData {
-  projects: readonly ProjectRef[];
+  projects: readonly ProjectGroup[];
   workspaces: Groups<WorkspaceRef>;
   agents: Groups<AgentRef>;
+}
+
+// Locating a filtered-out session must not expose unrelated hidden rows or
+// change the selection range to include them.
+export function includeTarget(tree: TreeData, filtered: TreeData, target: string, path: string[]): TreeData {
+  const [, projectKey, workspaceKey] = path;
+  const contains = (refs: readonly RowRef[] | undefined, key: string) => refs?.some(ref => ref.key === key);
+  const children = filtered.workspaces.get(projectKey);
+  const sessions = filtered.agents.get(workspaceKey);
+  const project = tree.projects.find(p => p.key === projectKey);
+  if (!project || !contains(tree.workspaces.get(projectKey), workspaceKey)) return filtered;
+  if (target !== workspaceKey && !contains(tree.agents.get(workspaceKey), target)) return filtered;
+  if (filtered.projects.includes(project) && contains(children, workspaceKey)
+    && (target === workspaceKey || contains(sessions, target))) return filtered;
+  const workspaces = new Map(filtered.workspaces);
+  const agents = new Map(filtered.agents);
+  const included = filtered.projects.includes(project);
+  workspaces.set(projectKey, (tree.workspaces.get(projectKey) ?? []).filter(w =>
+    w.key === workspaceKey || (included && contains(children, w.key))));
+  agents.set(workspaceKey, (tree.agents.get(workspaceKey) ?? []).filter(a =>
+    a.key === target || (included && contains(sessions, a.key))));
+  return { projects: tree.projects.filter(p => p === project || filtered.projects.includes(p)), workspaces, agents };
 }
 
 export function groupRefs<Ref>(
@@ -42,7 +79,7 @@ export function sortProjects(
 }
 
 export function visibleRows(
-  projects: readonly ProjectRef[],
+  projects: readonly ProjectGroup[],
   workspaces: Groups<WorkspaceRef>,
   agents: Groups<AgentRef>,
   closedProjects: ReadonlySet<string>,

@@ -1,7 +1,20 @@
-import { useAgents, usePaseo, useSubscription } from "@getpaseo/plugin/client";
+import { getPaseoClient, useAgents, usePaseo, useSubscription, type PluginHostSummary } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState } from "react";
 import { completedTurns, recordEnd } from "../shared/activity";
 import { activityKey } from "./project-sort";
+import { createSessionPrompts } from "./session-prompts";
+
+// The sidebar snapshot has a workspace-wide prompt time. Borrow each online
+// host's API for session timestamps only while session recency is selected.
+export function useSessionPrompts(enabled: boolean, hosts: readonly PluginHostSummary[]) {
+  const [prompts, setPrompts] = useState(new Map<string, string>());
+  const [sources] = useState(() => createSessionPrompts(getPaseoClient, setPrompts));
+  useEffect(() => {
+    sources.sync(new Set(enabled ? hosts.filter(h => h.status === "online").map(h => h.serverId) : []));
+  }, [enabled, hosts, sources]);
+  useEffect(() => () => sources.dispose(), [sources]);
+  return prompts;
+}
 
 export function useCompletedTurns(enabled: boolean) {
   const paseo = usePaseo();

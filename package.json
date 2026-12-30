@@ -1,8 +1,8 @@
 {
   "name": "paseo-workspace-sidebar",
   "private": true,
-  "version": "0.3.0",
-  "description": "Browse workspaces and sessions by host, sort projects by recent activity, filter by label, rename with AI, and archive in bulk.",
+  "version": "0.4.0",
+  "description": "Sort projects, workspaces and sessions independently across hosts, jump to pending tasks, check Git changes and rename with AI.",
   "author": "wxblue",
   "license": "MIT",
   "repository": {

@@ -1,7 +1,7 @@
 import { useTranslation, type PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
-import { ActivityIndicator, View } from "react-native";
+import { ActivityIndicator, Text, View } from "react-native";
 import { messages } from "./messages";
 import type { SessionStatus } from "./status";
 import { isDarkSurface } from "./theme";
@@ -11,7 +11,8 @@ const lightDots = { running: "#268ae0", alert: "#b37824", failed: "#f12e2f", att
 const darkDots = { running: "#5caaf6", alert: "#db932e", failed: "#f7796d", attention: "#35c264" };
 const dot = { width: 6, height: 6, borderRadius: 3 };
 
-export function StatusMark({ status, theme, backgroundColor, inline = false }: {
+export function StatusMark({ status, theme, backgroundColor, inline = false, count = 1 }: {
+  count?: number;
   status: Exclude<SessionStatus, "done">;
   theme: PluginSidebarViewProps["theme"];
   backgroundColor: string;
@@ -44,13 +45,14 @@ export function StatusMark({ status, theme, backgroundColor, inline = false }: {
       mark = <View style={{ ...dot, backgroundColor: palette.attention }} />;
       break;
   }
-  const size = status === "running" ? 14 : 12;
+  const size = count > 1 || status === "running" ? 14 : 12;
   const offset = 2 - size / 2;
-  return <View accessible accessibilityLabel={t(`statuses.${status}`)} pointerEvents="none"
+  return <View accessible accessibilityLabel={t(`statuses.${status}`) + (count > 1 ? " " + count : "")} pointerEvents="none"
     testID={"workspace-tree-status-" + status} style={[
       { width: size, height: size, borderRadius: size / 2, backgroundColor, alignItems: "center", justifyContent: "center" },
       !inline && { position: "absolute", bottom: offset, right: offset },
     ]}>
-    {mark}
+    {count > 1 ? <Text style={{ color: palette[status === "needs_input" ? "alert" : status === "waiting" ? "running" : status],
+      fontWeight: "700", fontSize: count > 9 ? 9 : 11 }}>{count > 9 ? "9+" : count}</Text> : mark}
   </View>;
 }

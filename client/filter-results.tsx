@@ -1,4 +1,5 @@
-import { useAgents, useProjects, useWorkspaces, type PluginHostSummary } from "@getpaseo/plugin/client";
+import { useAgents, useProjects, useTranslation, useWorkspaces, type PluginHostSummary } from "@getpaseo/plugin/client";
+import { messages } from "./messages";
 import { useMemo, type ReactNode } from "react";
 import { filterTree, type SidebarFilters } from "./filter";
 import { sessionStatus, type SessionStatus } from "./status";
@@ -22,6 +23,8 @@ export function FilterResults({ data, query, filters, hosts, children }: {
   hosts: readonly PluginHostSummary[];
   children(result: TreeData): ReactNode;
 }) {
+  const { t } = useTranslation(messages);
+  const ungrouped = t("ungrouped");
   const projects = useProjects({ groupBy: ({ displayName, rootPath }) => displayName + " " + rootPath });
   const workspaces = useWorkspaces({
     where: (workspace) => !workspace.background,
@@ -43,15 +46,19 @@ export function FilterResults({ data, query, filters, hosts, children }: {
         workspaceLabels.set(workspace.key, labels);
       }
     }
+    const projectText = indexGroups(projects, (text, ref) => text + " " + (hostLabels.get(ref.hostId) ?? ""));
+    for (const ref of data.projects) {
+      if (ref.kind === "ungrouped") projectText.set(ref.key, ungrouped + " " + (hostLabels.get(ref.hostId) ?? ""));
+    }
     return {
-      projectText: indexGroups(projects, (text, ref) => text + " " + (hostLabels.get(ref.hostId) ?? "")),
+      projectText,
       workspaceText, workspaceLabels,
       session: indexGroups(sessions, (key) => {
         const [title, provider, status] = JSON.parse(key) as [string, string, SessionStatus];
         return { text: title + " " + provider, provider, status };
       }),
     };
-  }, [hosts, projects, workspaces, sessions]);
+  }, [hosts, projects, workspaces, sessions, data.projects, ungrouped]);
   const filtered = useMemo(() => filterTree(data, filters, query, index), [data, filters, query, index]);
   return children(filtered);
 }

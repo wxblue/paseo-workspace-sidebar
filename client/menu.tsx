@@ -264,7 +264,7 @@ function RemoveProject({ reference, target, theme, anchor, onClose }: {
   const remove = useRpc(removeProject);
   const host = useHosts().find((item) => item.serverId === reference.hostId);
   const project = useProject(reference);
-  const workspaces = useWorkspaces({ hosts: [reference.hostId], where: (item) => item.project.key === reference.key });
+  const workspaces = useWorkspaces({ hosts: [reference.hostId], where: (item) => item.project?.key === reference.key });
   const keys = new Set(workspaces.map((item) => item.key));
   const agents = useAgents({ hosts: [reference.hostId], where: (agent) => keys.has(agent.workspace.key) });
   const workspaceIds = workspaces.map((workspace) => workspace.id);

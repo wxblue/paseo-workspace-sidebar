@@ -118,5 +118,6 @@ export async function startHost(t, label, primary) {
     return { agentId, finish: () => writeFile(join(home, "finish-archive-test"), "") };
   }
   const releaseRename = () => writeFile(join(home, "finish-rename-test"), "");
-  return { label, serverId: status.serverId, address, origin: "http://" + address, workspace, session, json, startBusySession, releaseRename, root };
+  const managed = (await cli("workspace", "create", "--help")).includes("local|worktree|managed");
+  return { label, serverId: status.serverId, address, origin: "http://" + address, workspace, session, json, startBusySession, releaseRename, root, managed };
 }

@@ -6,22 +6,24 @@
   "media": [
     "assets/screenshots/en-US/desktop.png",
     "assets/screenshots/en-US/mobile.png",
+    "assets/screenshots/en-US/activity.png",
     "assets/screenshots/en-US/sort.png",
     "assets/screenshots/en-US/ai-rename.png",
     "assets/screenshots/en-US/host-color.png"
   ],
-  "description": "Browse workspaces and sessions by host, sort projects by recent activity, filter by label, rename with AI, and archive in bulk.",
+  "description": "Sort projects, workspaces and sessions independently across hosts, jump to pending tasks, check Git changes and rename with AI.",
   "translations": {
     "zh-CN": {
       "name": "工作区侧栏",
       "media": [
         "assets/screenshots/zh-CN/desktop.png",
         "assets/screenshots/zh-CN/mobile.png",
+        "assets/screenshots/zh-CN/activity.png",
         "assets/screenshots/zh-CN/sort.png",
         "assets/screenshots/zh-CN/ai-rename.png",
         "assets/screenshots/zh-CN/host-color.png"
       ],
-      "description": "按主机分组浏览项目、工作区和会话，支持按最近活跃排序、标签筛选、AI 重命名和工作区批量归档。"
+      "description": "按主机分组，支持项目、工作区和会话独立排序，可快速定位当前会话、查看待处理任务和 Git 增删行数，并用 AI 重命名。"
     }
   },
   "requirements": {
